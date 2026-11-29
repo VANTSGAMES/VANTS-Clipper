@@ -1,19 +1,35 @@
+import base64
+import json
 import os
+import shutil
+import subprocess
+import tempfile
+import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
+import instant_replay as ir
+import medal_client as mc
+import soundcloud_client as sc
 import vants_clipper as vc
 
 
 class FakeResp:
-    def __init__(self, status_code: int, payload: dict):
+    def __init__(self, status_code: int, payload: object, headers: dict[str, str] | None = None, chunks: list[bytes] | None = None):
         self.status_code = status_code
         self.ok = 200 <= status_code < 300
         self._payload = payload
-        self.headers = {"content-type": "application/json"}
+        self.headers = headers or {"content-type": "application/json"}
+        self._chunks = chunks or []
+        self.content = json.dumps(payload).encode("utf-8") if payload is not None else b""
+        self.text = self.content.decode("utf-8", errors="ignore")
 
     def json(self):
         return self._payload
+
+    def iter_content(self, chunk_size: int = 65536):
+        yield from self._chunks
 
 
 class TestVantsClipper(unittest.TestCase):
@@ -67,6 +83,402 @@ class TestVantsClipper(unittest.TestCase):
                 seo = vc.optimizar_con_vidiq("Ace Ascent", "VALORANT", {"vidiq": {"activo": True}})
                 self.assertEqual(seo["source"], "vidiq_mcp")
                 self.assertIn("Ascent", seo["title"])
+
+    def test_detectar_juego_clip_replay_y_subcarpeta(self):
+        cfg = {"juego_default": "VALORANT"}
+        self.assertEqual(
+            vc.detectar_juego_clip(Path("/tmp/clips_instant_replay/VANTS_Replay_Counter_Strike_2_20261129_150000.mp4"), cfg),
+            "Counter Strike 2",
+        )
+        self.assertEqual(vc.detectar_juego_clip(Path("/tmp/Medal/Clips/Fortnite/win.mp4"), cfg), "Fortnite")
+        self.assertEqual(vc.detectar_juego_clip(Path("/tmp/Medal/Clips/clip.mp4"), cfg), "VALORANT")
+
+
+class TestInstantReplay(unittest.TestCase):
+    def test_parsear_hotkey_valid_and_invalid(self):
+        mods, vk, lbl = ir.parsear_hotkey("F8")
+        self.assertEqual(mods, ir.MOD_NOREPEAT)
+        self.assertEqual(vk, 0x77)
+        self.assertEqual(lbl, "F8")
+
+        mods2, vk2, lbl2 = ir.parsear_hotkey("Ctrl+Alt+F10")
+        self.assertEqual(mods2, ir.MOD_NOREPEAT | ir.MOD_CONTROL | ir.MOD_ALT)
+        self.assertEqual(vk2, 0x79)
+        self.assertEqual(lbl2, "Ctrl+Alt+F10")
+
+        with self.assertRaises(ValueError):
+            ir.parsear_hotkey("Ctrl+Alt")
+        with self.assertRaises(ValueError):
+            ir.parsear_hotkey("F8+F9")
+        with self.assertRaises(ValueError):
+            ir.parsear_hotkey("TECLA_INVENTADA")
+
+    def test_construir_comando_buffer_ddagrab_y_audio(self):
+        cmd, tiene_audio = ir.construir_comando_buffer(
+            "ffmpeg",
+            Path("/tmp/buf"),
+            {
+                "fps": 60,
+                "duracion_seg": 30,
+                "segmento_seg": 5,
+                "audio_dispositivo": "Stereo Mix",
+                "mic_dispositivo": "HyperX QuadCast",
+            },
+            encoder="h264_nvenc",
+            captura="ddagrab",
+        )
+        self.assertTrue(tiene_audio)
+        self.assertIn("ddagrab=output_idx=0:framerate=60:draw_mouse=1", " ".join(cmd))
+        self.assertIn("h264_nvenc", cmd)
+        self.assertIn("amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[aout]", " ".join(cmd))
+        self.assertIn("-segment_wrap", cmd)
+
+    def test_seleccionar_segmentos_recientes_respeta_orden_y_excluye_activo(self):
+        with tempfile.TemporaryDirectory() as td:
+            buf = Path(td)
+            now = 2_000_000.0
+            # Simulamos wrap-around: seg_004 es más antiguo que seg_000 y seg_001
+            specs = [
+                ("seg_004.ts", now - 20.0, 120_000),
+                ("seg_000.ts", now - 15.0, 120_000),
+                ("seg_001.ts", now - 10.0, 120_000),
+                ("seg_002.ts", now - 5.0, 120_000),
+                ("seg_003.ts", now - 0.1, 4_096),  # recién abierto
+            ]
+            for name, mt, size in specs:
+                p = buf / name
+                p.write_bytes(b"\x47" * size)
+                os.utime(p, (mt, mt))
+
+            elegidos = ir.seleccionar_segmentos_recientes(buf, duracion_seg=15, segmento_seg=5, ahora=now)
+            self.assertEqual([p.name for p in elegidos], ["seg_000.ts", "seg_001.ts", "seg_002.ts"])
+
+
+class TestMedalClient(unittest.TestCase):
+    def test_detectar_carpetas_medal_lee_settings_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            clips_dir = root / "MiDisco" / "MedalClips"
+            clips_dir.mkdir(parents=True)
+            settings = root / "LocalApp" / "Medal" / "store" / "settings.json"
+            settings.parent.mkdir(parents=True)
+            settings.write_text(json.dumps({"recorder": {"clipFolder": str(clips_dir)}}), encoding="utf-8")
+
+            with patch.dict(
+                os.environ,
+                {"LOCALAPPDATA": str(root / "LocalApp"), "APPDATA": "", "USERPROFILE": str(root / "NoUser")},
+                clear=False,
+            ):
+                carpetas = mc.detectar_carpetas_medal({"medal": {"detectar_carpeta_local": True}})
+                self.assertEqual([p.resolve() for p in carpetas], [clips_dir.resolve()])
+
+    def test_obtener_y_sincronizar_clips_medal_api(self):
+        payload = {
+            "contentObjects": [
+                {
+                    "contentId": "cid_video_1",
+                    "contentTitle": "Clutch 1v4 en Haven",
+                    "directClipUrl": "https://medal.tv/games/valorant/clips/abc123",
+                    "embedIframeCode": "<iframe src='https://medal.tv/clip/abc123'></iframe>",
+                    "videoLengthSeconds": 28,
+                    "categoryId": "10",
+                    "categoryName": "VALORANT",
+                },
+                {
+                    "contentId": "cid_screenshot",
+                    "contentTitle": "Captura pantalla",
+                    "directClipUrl": "https://medal.tv/clips/shot",
+                    "videoLengthSeconds": 0,
+                },
+            ]
+        }
+        with patch.dict(os.environ, {"MEDAL_API_KEY": "pub_test_key"}, clear=False):
+            with patch.object(mc, "requests") as mock_req:
+                mock_req.get.return_value = FakeResp(200, payload)
+                estado: dict = {}
+                vants_calls: list = []
+                bot_calls: list = []
+
+                res1 = mc.sincronizar_clips_medal(
+                    {"medal": {"user_id": "123456", "limit": 5}},
+                    estado,
+                    publicar_vants_fn=lambda url, title, juego, cfg: (vants_calls.append((url, title, juego)) or True),
+                    notificar_bot_fn=lambda url, title, juego, src, cfg: (bot_calls.append((url, src)) or True),
+                )
+                self.assertTrue(res1["ok"])
+                self.assertEqual(res1["nuevos"], 1)
+                self.assertEqual(len(vants_calls), 1)
+                self.assertEqual(bot_calls[0][1], "medal_api")
+
+                # Verificar header Authorization oficial
+                _, kwargs = mock_req.get.call_args
+                self.assertEqual(kwargs["headers"]["Authorization"], "pub_test_key")
+                self.assertEqual(kwargs["params"]["userId"], "123456")
+
+                # Segunda sincronización no debe duplicar clips ya procesados
+                res2 = mc.sincronizar_clips_medal(
+                    {"medal": {"user_id": "123456"}},
+                    estado,
+                    publicar_vants_fn=lambda *a: (vants_calls.append(a) or True),
+                )
+                self.assertEqual(res2["nuevos"], 0)
+                self.assertEqual(len(vants_calls), 1)
+
+
+class TestSoundCloudClient(unittest.TestCase):
+    def test_validacion_url_soundcloud(self):
+        self.assertTrue(sc.es_url_soundcloud("https://soundcloud.com/forss/flickermood"))
+        self.assertTrue(sc.es_url_soundcloud("https://on.soundcloud.com/abc123"))
+        self.assertFalse(sc.es_url_soundcloud("https://evil.com/soundcloud.com/x"))
+        self.assertFalse(sc.es_url_soundcloud("file:///etc/passwd"))
+        self.assertFalse(sc.es_url_soundcloud("javascript:alert(1)"))
+
+    def test_oembed_y_creditos_sin_duplicar(self):
+        with patch.object(sc, "requests") as mock_req:
+            mock_req.get.return_value = FakeResp(
+                200,
+                {
+                    "title": "Flickermood by Forss",
+                    "author_name": "Forss",
+                    "author_url": "https://soundcloud.com/forss",
+                    "thumbnail_url": "//i1.sndcdn.com/artworks-123.jpg",
+                    "html": "<iframe></iframe>",
+                },
+            )
+            meta = sc.obtener_oembed_soundcloud("https://soundcloud.com/forss/flickermood")
+            self.assertIsNotNone(meta)
+            self.assertEqual(meta["thumbnail_url"], "https://i1.sndcdn.com/artworks-123.jpg")
+            cred = sc.formatear_credito_soundcloud(meta)
+            self.assertIn("Flickermood by Forss", cred)
+            self.assertIn("https://soundcloud.com/forss/flickermood", cred)
+            # No duplica "— Forss" cuando ya está en el título
+            self.assertNotIn("— Forss", cred)
+
+            desc1 = sc.adjuntar_credito_descripcion("Clip VALORANT", cred)
+            desc2 = sc.adjuntar_credito_descripcion(desc1, cred)
+            self.assertEqual(desc1, desc2)
+
+    def test_oauth_2_1_client_credentials_basic_auth_cache_y_refresh(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cfg = {"soundcloud": {"token_cache": "sc_tok.json"}}
+            with patch.dict(
+                os.environ,
+                {"SOUNDCLOUD_CLIENT_ID": "cid_demo", "SOUNDCLOUD_CLIENT_SECRET": "csec_demo", "SOUNDCLOUD_ACCESS_TOKEN": ""},
+                clear=False,
+            ):
+                with patch.object(sc, "requests") as mock_req:
+                    mock_req.post.return_value = FakeResp(
+                        200,
+                        {"access_token": "tok_1", "refresh_token": "ref_1", "expires_in": 3600},
+                    )
+                    tok1 = sc.obtener_token_soundcloud(cfg, base)
+                    self.assertEqual(tok1, "tok_1")
+
+                    # Confirmar HTTP Basic Auth obligatorio en OAuth 2.1 de SoundCloud
+                    _, kwargs = mock_req.post.call_args
+                    expected_basic = base64.b64encode(b"cid_demo:csec_demo").decode("ascii")
+                    self.assertEqual(kwargs["headers"]["Authorization"], f"Basic {expected_basic}")
+                    self.assertEqual(kwargs["data"]["grant_type"], "client_credentials")
+
+                    # Segunda llamada debe leer de caché sin hacer otro POST
+                    tok2 = sc.obtener_token_soundcloud(cfg, base)
+                    self.assertEqual(tok2, "tok_1")
+                    self.assertEqual(mock_req.post.call_count, 1)
+
+                    # Al forzar renovación debe usar grant_type=refresh_token
+                    mock_req.post.return_value = FakeResp(
+                        200,
+                        {"access_token": "tok_2", "refresh_token": "ref_2", "expires_in": 3600},
+                    )
+                    tok3 = sc.obtener_token_soundcloud(cfg, base, forzar_renovacion=True)
+                    self.assertEqual(tok3, "tok_2")
+                    _, kwargs_ref = mock_req.post.call_args
+                    self.assertEqual(kwargs_ref["data"]["grant_type"], "refresh_token")
+                    self.assertEqual(kwargs_ref["data"]["refresh_token"], "ref_1")
+
+    def test_buscar_y_descargar_solo_pistas_descargables(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cfg = {"soundcloud": {"token_cache": "sc_tok.json"}}
+            with patch.dict(os.environ, {"SOUNDCLOUD_ACCESS_TOKEN": "tok_direct"}, clear=False):
+                with patch.object(sc, "requests") as mock_req:
+                    mock_req.get.return_value = FakeResp(
+                        200,
+                        {
+                            "collection": [
+                                {
+                                    "id": 999,
+                                    "title": "Phonk VANTS",
+                                    "user": {"username": "BeatMaker", "permalink_url": "https://soundcloud.com/beatmaker"},
+                                    "permalink_url": "https://soundcloud.com/beatmaker/phonk-vants",
+                                    "license": "cc-by",
+                                    "downloadable": True,
+                                    "download_url": "https://api.soundcloud.com/tracks/999/download",
+                                    "access": "playable",
+                                },
+                                {
+                                    "id": 888,
+                                    "title": "Solo Stream",
+                                    "user": {"username": "Other"},
+                                    "permalink_url": "https://soundcloud.com/other/stream",
+                                    "downloadable": False,
+                                    "access": "playable",
+                                },
+                            ]
+                        },
+                    )
+                    tracks = sc.buscar_tracks_soundcloud("phonk", cfg, base, solo_descargables=True)
+                    self.assertEqual(len(tracks), 1)
+                    self.assertEqual(tracks[0]["id"], "999")
+                    _, kwargs = mock_req.get.call_args
+                    self.assertEqual(kwargs["headers"]["Authorization"], "OAuth tok_direct")
+
+                    # Rechaza descarga si downloadable=False
+                    self.assertIsNone(
+                        sc.descargar_track_descargable_soundcloud(
+                            {"id": "888", "downloadable": False, "download_url": "https://api.soundcloud.com/x"},
+                            base / "musica_clips",
+                            cfg,
+                            base,
+                        )
+                    )
+
+                    # Acepta descarga oficial y crea .meta.json
+                    mock_req.get.return_value = FakeResp(
+                        200,
+                        None,
+                        headers={"content-type": "audio/mpeg"},
+                        chunks=[b"ID3fake_mp3_data"],
+                    )
+                    out = sc.descargar_track_descargable_soundcloud(tracks[0], base / "musica_clips" / "soundcloud", cfg, base)
+                    self.assertIsNotNone(out)
+                    self.assertTrue(out.is_file())
+                    meta = sc.leer_meta_pista(out)
+                    self.assertIsNotNone(meta)
+                    self.assertEqual(meta["license"], "cc-by")
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "Requiere ffmpeg y ffprobe instalados")
+class TestRealFFmpegPipelines(unittest.TestCase):
+    def _probe_streams(self, media_path: Path) -> dict:
+        proc = subprocess.run(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-show_entries", "stream=codec_type,codec_name,width,height,channels:format=duration",
+                "-of", "json",
+                str(media_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(proc.stdout)
+
+    def test_real_vertical_9_16_con_ducking_sin_ducking_y_video_mudo(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            clip_con_audio = root / "game.mp4"
+            clip_mudo = root / "silent.mp4"
+            bgm = root / "beat.mp3"
+
+            # Generar clip 16:9 de 2s con audio de juego (tono 440Hz)
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=2",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+                    str(clip_con_audio),
+                ],
+                check=True,
+            )
+            # Generar clip mudo de 2s
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=2",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-an",
+                    str(clip_mudo),
+                ],
+                check=True,
+            )
+            # Generar pista musical de fondo (tono 220Hz, 1.5s para probar -stream_loop -1)
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=44100:duration=1.5",
+                    "-c:a", "libmp3lame", "-b:a", "128k",
+                    str(bgm),
+                ],
+                check=True,
+            )
+
+            self.assertTrue(vc.tiene_pista_audio(clip_con_audio))
+            self.assertFalse(vc.tiene_pista_audio(clip_mudo))
+
+            # 1) Con música + ducking (sidechaincompress)
+            out_duck = root / "out_duck.mp4"
+            vc.convertir_vertical_9_16(clip_con_audio, out_duck, duracion_max=5, musica_path=bgm, volumen_musica=0.25, ducking=True)
+            info_duck = self._probe_streams(out_duck)
+            v_streams = [s for s in info_duck["streams"] if s["codec_type"] == "video"]
+            a_streams = [s for s in info_duck["streams"] if s["codec_type"] == "audio"]
+            self.assertEqual((v_streams[0]["width"], v_streams[0]["height"]), (1080, 1920))
+            self.assertEqual(len(a_streams), 1)
+            self.assertEqual(a_streams[0]["codec_name"], "aac")
+
+            # 2) Con música sin ducking
+            out_noduck = root / "out_noduck.mp4"
+            vc.convertir_vertical_9_16(clip_con_audio, out_noduck, duracion_max=5, musica_path=bgm, volumen_musica=0.2, ducking=False)
+            self.assertTrue(out_noduck.is_file() and out_noduck.stat().st_size > 10_000)
+
+            # 3) Vídeo mudo + música de fondo
+            out_mudo = root / "out_mudo.mp4"
+            vc.convertir_vertical_9_16(clip_mudo, out_mudo, duracion_max=5, musica_path=bgm, volumen_musica=0.3, ducking=True)
+            info_mudo = self._probe_streams(out_mudo)
+            self.assertTrue(any(s["codec_type"] == "audio" for s in info_mudo["streams"]))
+
+    def test_real_instant_replay_buffer_circular_y_volcado(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            buf_dir = root / "buf"
+            out_dir = root / "clips"
+            cfg = {
+                "juego_default": "VALORANT",
+                "instant_replay": {
+                    "duracion_seg": 10,
+                    "segmento_seg": 2,
+                    "fps": 24,
+                    "encoder": "libx264",
+                    "captura": "lavfi_test",
+                    "resolucion_prueba": "320x180",
+                    "audio_prueba": True,
+                    "buffer_dir": str(buf_dir),
+                    "cooldown_seg": 1,
+                },
+            }
+            recorder = ir.InstantReplayRecorder(cfg, out_dir)
+            try:
+                ok = recorder.iniciar(registrar_hotkey=False)
+                self.assertTrue(ok)
+                # Esperar a que se generen al menos 2 segmentos TS (~4.5s)
+                deadline = time.time() + 10.0
+                while time.time() < deadline:
+                    segs = [p for p in buf_dir.glob("seg_*.ts") if p.stat().st_size > 10_000]
+                    if len(segs) >= 2:
+                        break
+                    time.sleep(0.3)
+
+                clip = recorder.guardar_clip(excluir_en_escritura=True)
+                self.assertIsNotNone(clip)
+                self.assertTrue(clip.is_file())
+                info = self._probe_streams(clip)
+                types = {s["codec_type"] for s in info["streams"]}
+                self.assertEqual(types, {"video", "audio"})
+                self.assertGreater(float(info["format"]["duration"]), 1.0)
+            finally:
+                recorder.detener()
 
 
 if __name__ == "__main__":

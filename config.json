@@ -22,6 +22,45 @@
     "riot_client_path": "",
     "args": ["--launch-product=valorant", "--launch-patchline=live"]
   },
+  "instant_replay": {
+    "activo": false,
+    "hotkey": "F8",
+    "duracion_seg": 30,
+    "segmento_seg": 5,
+    "fps": 60,
+    "bitrate_kbps": 12000,
+    "encoder": "auto",
+    "captura": "auto",
+    "monitor_idx": 0,
+    "dibujar_cursor": true,
+    "audio_dispositivo": "",
+    "mic_dispositivo": "",
+    "sonido_confirmacion": true,
+    "cooldown_seg": 3
+  },
+  "medal": {
+    "detectar_carpeta_local": true,
+    "carpeta_local": "",
+    "sync_api_activo": false,
+    "env_api_key": "MEDAL_API_KEY",
+    "user_id": "",
+    "category_id": "",
+    "limit": 10,
+    "intervalo_sync_seg": 180
+  },
+  "soundcloud": {
+    "activo": false,
+    "modo": "rotativo",
+    "carpeta_musica": "musica_clips",
+    "archivo_local": "",
+    "track_url": "",
+    "volumen_musica": 0.22,
+    "ducking": true,
+    "env_client_id": "SOUNDCLOUD_CLIENT_ID",
+    "env_client_secret": "SOUNDCLOUD_CLIENT_SECRET",
+    "env_access_token": "SOUNDCLOUD_ACCESS_TOKEN",
+    "token_cache": "soundcloud_token.json"
+  },
   "spike": { "umbral_min": 6, "multiplicador": 2.5, "cooldown_seg": 90 },
   "plataformas": {
     "youtube": { "activo": true, "client_secrets": "yt_client_secret.json", "token": "yt_token.json", "privacidad": "public" },

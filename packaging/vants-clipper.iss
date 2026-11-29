@@ -33,7 +33,8 @@ Source: "..\config.json"; DestDir: "{app}"; Flags: onlyifdoesntexist
 
 [Icons]
 Name: "{group}\VANTS Clipper"; Filename: "{app}\{#MyAppExeName}"
-Name: "{group}\VALORANT + VANTS Clipper"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--launch-valorant"
+Name: "{group}\VANTS Clipper · Instant Replay (F8)"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--instant-replay"
+Name: "{group}\VALORANT + VANTS Clipper"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--launch-valorant --instant-replay"
 Name: "{group}\Desinstalar VANTS Clipper"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\VANTS Clipper"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
@@ -41,4 +42,4 @@ Name: "{autodesktop}\VANTS Clipper"; Filename: "{app}\{#MyAppExeName}"; Tasks: d
 Name: "desktopicon"; Description: "Crear acceso directo en el Escritorio"; GroupDescription: "Accesos directos:"
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--chequeo"; Description: "Verificar Razer Cortex y VALORANT"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--chequeo"; Description: "Verificar GPU, Instant Replay, Medal, SoundCloud y VALORANT"; Flags: nowait postinstall skipifsilent

@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """
-VANTS Clipper — Agente Windows para capturar clips de Razer Cortex (VALORANT y otros),
-convertirlos a 9:16 (YouTube Shorts), optimizar título/tags con vidIQ MCP y subirlos
-automáticamente a YouTube Shorts y VANTS GAMES (https://vants.cc).
+VANTS Clipper — Agente Windows estilo Medal para capturar clips con Instant Replay (F8),
+vigilar Razer Cortex / Medal.tv / OBS, convertirlos a 9:16 con música de fondo y créditos
+automáticos de SoundCloud, optimizar título/tags con vidIQ MCP y subirlos automáticamente
+a YouTube Shorts, VANTS GAMES (https://vants.cc) y Discord.
 
 Uso:
   python vants_clipper.py --chequeo
   python vants_clipper.py
-  python vants_clipper.py --launch-valorant
-  python vants_clipper.py --test-convert "C:\\ruta\\al\\clip.mp4"
+  python vants_clipper.py --instant-replay --hotkey F8
+  python vants_clipper.py --launch-valorant --instant-replay
+  python vants_clipper.py --sync-medal
+  python vants_clipper.py --soundcloud-info "https://soundcloud.com/artista/pista"
+  python vants_clipper.py --test-convert "C:\\ruta\\al\\clip.mp4" --music "musica_clips\\beat.mp3"
 """
 
 from __future__ import annotations
@@ -32,13 +36,18 @@ try:
 except ImportError:
     requests = None
 
-APP_VERSION = "1.1.1"
+import instant_replay
+import medal_client
+import soundcloud_client
+
+APP_VERSION = "1.2.0"
 GITHUB_RELEASES_API = "https://api.github.com/repos/VANTSGAMES/VANTS-Clipper/releases/latest"
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 ESTADO_PATH = BASE_DIR / "estado.json"
 VERTICAL_DIR = BASE_DIR / "clips_verticales"
+REPLAY_DIR = BASE_DIR / "clips_instant_replay"
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".ts", ".m4v", ".webm"}
 VIDIQ_MCP_URL = "https://mcp.vidiq.com/mcp"
@@ -144,34 +153,48 @@ def guardar_estado(estado: dict[str, Any]) -> None:
 
 
 def detectar_carpetas_cortex(cfg: dict[str, Any]) -> list[Path]:
-    """Devuelve las carpetas válidas de clips de Razer Cortex (y carpetas extra como OBS/ShadowPlay)."""
+    """Devuelve carpetas válidas de clips: Razer Cortex, Medal.tv, Instant Replay y carpetas extra."""
     candidatos: list[Path] = []
+    vistas: set[str] = set()
+
+    def _agregar(p: Path) -> None:
+        if p.is_dir():
+            clave = str(p.resolve()).lower()
+            if clave not in vistas:
+                vistas.add(clave)
+                candidatos.append(p)
+
     dir_cfg = str(cfg.get("cortex_clip_dir") or "").strip()
     if dir_cfg:
-        p = Path(os.path.expandvars(dir_cfg)).expanduser()
-        if p.exists():
-            candidatos.append(p)
+        _agregar(Path(os.path.expandvars(dir_cfg)).expanduser())
 
     for extra in cfg.get("carpetas_extra") or []:
         s = str(extra or "").strip()
         if s:
-            pe = Path(os.path.expandvars(s)).expanduser()
-            if pe.is_dir() and pe not in candidatos:
-                candidatos.append(pe)
+            _agregar(Path(os.path.expandvars(s)).expanduser())
 
     local_app = os.environ.get("LOCALAPPDATA") or ""
     if local_app:
         patron_val = os.path.join(local_app, "Razer", "Razer Cortex", "GameClips", "*", "Videos", "VALORANT")
         for match in glob.glob(patron_val):
-            pm = Path(match)
-            if pm.is_dir() and pm not in candidatos:
-                candidatos.append(pm)
-        # También revisa si existe carpeta raíz GameClips
+            _agregar(Path(match))
         raiz = Path(local_app) / "Razer" / "Razer Cortex" / "GameClips"
         if raiz.is_dir() and not candidatos:
-            candidatos.append(raiz)
+            _agregar(raiz)
+
+    # Autodetección de carpeta local de Medal.tv (settings.json + rutas predeterminadas)
+    for carpeta_medal in medal_client.detectar_carpetas_medal(cfg):
+        _agregar(carpeta_medal)
+
+    # Carpeta propia de Instant Replay (F8) si ya existe o está activada
+    if REPLAY_DIR.is_dir():
+        _agregar(REPLAY_DIR)
 
     return candidatos
+
+
+# Alias semántico para las nuevas fuentes (Razer Cortex + Medal + Instant Replay + OBS/ShadowPlay)
+detectar_carpetas_clips = detectar_carpetas_cortex
 
 
 def localizar_riot_client(cfg: dict[str, Any]) -> Path | None:
@@ -220,7 +243,7 @@ def lanzar_valorant(cfg: dict[str, Any]) -> bool:
 
 
 def esperar_archivo_estable(path: Path, checks: int = 3, intervalo: float = 1.5) -> bool:
-    """Espera hasta que Razer Cortex termine de escribir el archivo de vídeo."""
+    """Espera hasta que el grabador termine de escribir el archivo de vídeo."""
     ultimo_tam = -1
     estables = 0
     for _ in range(40):
@@ -238,42 +261,131 @@ def esperar_archivo_estable(path: Path, checks: int = 3, intervalo: float = 1.5)
     return ultimo_tam > 0
 
 
-def convertir_vertical_9_16(origen: Path, destino: Path, duracion_max: int = 59) -> Path:
-    """Convierte el clip horizontal 16:9 a vertical 1080x1920 con fondo difuminado."""
+def tiene_pista_audio(video_path: Path) -> bool:
+    """Detecta si el archivo de vídeo contiene al menos una pista de audio."""
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "a",
+                    "-show_entries",
+                    "stream=index",
+                    "-of",
+                    "csv=p=0",
+                    str(video_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if proc.returncode == 0:
+                return bool((proc.stdout or "").strip())
+        except Exception:
+            pass
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        try:
+            proc = subprocess.run([ffmpeg, "-i", str(video_path)], capture_output=True, text=True, timeout=8)
+            return bool(re.search(r"Stream #\d+:\d+.*Audio:", proc.stderr or ""))
+        except Exception:
+            pass
+    return True
+
+
+def construir_filtro_vertical(
+    con_musica: bool = False,
+    clip_tiene_audio: bool = True,
+    volumen_musica: float = 0.22,
+    ducking: bool = True,
+) -> str:
+    """Construye el filter_complex de FFmpeg para 9:16 y mezcla opcional con ducking."""
+    vol = max(0.02, min(1.0, float(volumen_musica)))
+    video_chain = (
+        "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:5[bg];"
+        "[0:v]scale=1080:-2:force_original_aspect_ratio=decrease[fg];"
+        "[bg][fg]overlay=(W-w)/2:(H-h)/2,fps=60"
+    )
+    if not con_musica:
+        return video_chain
+
+    video_chain += "[vout]"
+    if not clip_tiene_audio:
+        audio_chain = (
+            f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo,"
+            f"volume={vol:.3f},afade=t=in:st=0:d=0.6[aout]"
+        )
+        return f"{video_chain};{audio_chain}"
+
+    if ducking:
+        audio_chain = (
+            "[0:a]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[game_mix][game_sc];"
+            f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={vol:.3f},afade=t=in:st=0:d=0.6[bgm_raw];"
+            "[bgm_raw][game_sc]sidechaincompress=threshold=0.04:ratio=6:attack=25:release=300[bgm_duck];"
+            "[game_mix][bgm_duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.95[aout]"
+        )
+    else:
+        audio_chain = (
+            "[0:a]aformat=sample_rates=48000:channel_layouts=stereo[game_mix];"
+            f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={vol:.3f},afade=t=in:st=0:d=0.6[bgm];"
+            "[game_mix][bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.95[aout]"
+        )
+    return f"{video_chain};{audio_chain}"
+
+
+def convertir_vertical_9_16(
+    origen: Path,
+    destino: Path,
+    duracion_max: int = 59,
+    musica_path: Path | None = None,
+    volumen_musica: float = 0.22,
+    ducking: bool = True,
+) -> Path:
+    """Convierte el clip horizontal 16:9 a vertical 1080x1920 con música de fondo y ducking opcional."""
     destino.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg no está instalado en PATH. Ejecuta: winget install Gyan.FFmpeg")
 
-    filtro = (
-        "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:5[bg];"
-        "[0:v]scale=1080:-2:force_original_aspect_ratio=decrease[fg];"
-        "[bg][fg]overlay=(W-w)/2:(H-h)/2,fps=60"
-    )
-    cmd = [
-        ffmpeg,
-        "-y",
-        "-i",
-        str(origen),
-        "-t",
-        str(max(5, int(duracion_max))),
-        "-filter_complex",
-        filtro,
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "20",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-movflags",
-        "+faststart",
-        str(destino),
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    usar_musica = bool(musica_path and Path(musica_path).is_file())
+    dur = str(max(5, int(duracion_max)))
+
+    def _ejecutar(con_bgm: bool) -> subprocess.CompletedProcess[str]:
+        clip_audio = tiene_pista_audio(origen) if con_bgm else True
+        filtro = construir_filtro_vertical(
+            con_musica=con_bgm,
+            clip_tiene_audio=clip_audio,
+            volumen_musica=volumen_musica,
+            ducking=ducking,
+        )
+        cmd = [ffmpeg, "-y", "-i", str(origen)]
+        if con_bgm and musica_path:
+            cmd.extend(["-stream_loop", "-1", "-i", str(musica_path)])
+        cmd.extend(["-t", dur, "-filter_complex", filtro])
+        if con_bgm:
+            cmd.extend(["-map", "[vout]", "-map", "[aout]"])
+            if not clip_audio:
+                cmd.append("-shortest")
+        cmd.extend([
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "20",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-movflags", "+faststart",
+            str(destino),
+        ])
+        return subprocess.run(cmd, capture_output=True, text=True)
+
+    proc = _ejecutar(usar_musica)
+    if proc.returncode != 0 and usar_musica:
+        print(f"[SoundCloud/Audio] No se pudo mezclar {Path(musica_path).name}; reintentando sin música...")
+        proc = _ejecutar(False)
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg falló: {proc.stderr[-500:]}")
     return destino
@@ -577,6 +689,28 @@ def huella_archivo(path: Path) -> str:
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
+_CARPETAS_GENERICAS_JUEGO = {
+    "videos",
+    "gameclips",
+    "clips",
+    "medal",
+    "clips_instant_replay",
+    "captures",
+    "grabaciones",
+}
+
+
+def detectar_juego_clip(origen: Path, cfg: dict[str, Any]) -> str:
+    """Infiere el juego a partir del nombre del archivo de Instant Replay o la subcarpeta."""
+    m = re.match(r"^VANTS_Replay_([A-Za-z0-9]+(?:_[A-Za-z0-9]+)*)_\d{8}_\d{6}$", origen.stem)
+    if m:
+        return m.group(1).replace("_", " ").strip()
+    parent_name = origen.parent.name.strip()
+    if parent_name and parent_name.lower() not in _CARPETAS_GENERICAS_JUEGO:
+        return parent_name
+    return str(cfg.get("juego_default") or "VALORANT")
+
+
 def procesar_clip(origen: Path, cfg: dict[str, Any], estado: dict[str, Any]) -> None:
     if not esperar_archivo_estable(origen):
         return
@@ -584,17 +718,37 @@ def procesar_clip(origen: Path, cfg: dict[str, Any], estado: dict[str, Any]) -> 
     if fid in estado.setdefault("procesados", {}):
         return
 
-    juego = origen.parent.name if origen.parent.name.lower() not in ("videos", "gameclips") else str(cfg.get("juego_default") or "VALORANT")
+    juego = detectar_juego_clip(origen, cfg)
     titulo_limpio = re.sub(r"[_\-]+", " ", origen.stem).strip() or f"Jugada {juego}"
-    print(f"\n[Cortex] Nuevo clip detectado: {origen.name} ({juego})")
+    print(f"\n[Clipper] Nuevo clip detectado: {origen.name} ({juego})")
+
+    sc_cfg = cfg.get("soundcloud") or {}
+    pista = soundcloud_client.seleccionar_musica_fondo(cfg, BASE_DIR, estado)
+    if pista.path:
+        print(f"[SoundCloud/Música] Mezclando pista de fondo: {pista.path.name} (ducking={sc_cfg.get('ducking', True)})")
+    elif pista.credit_text:
+        print(f"[SoundCloud] Créditos oEmbed listos: {pista.credit_text}")
 
     dur_max = min(59, int(cfg.get("duracion_max") or 59))
     salida = VERTICAL_DIR / f"{origen.stem}_9x16.mp4"
-    convertir_vertical_9_16(origen, salida, duracion_max=dur_max)
+    convertir_vertical_9_16(
+        origen,
+        salida,
+        duracion_max=dur_max,
+        musica_path=pista.path,
+        volumen_musica=float(sc_cfg.get("volumen_musica") or 0.22),
+        ducking=bool(sc_cfg.get("ducking", True)),
+    )
     print(f"[FFmpeg] Convertido a 9:16 -> {salida.name}")
 
     permitido, motivo_cuota, cuota_info = consumir_short_vants(cfg)
     seo = optimizar_con_vidiq(titulo_limpio, juego, cfg)
+    if pista.credit_text:
+        seo["description"] = soundcloud_client.adjuntar_credito_descripcion(
+            seo.get("description", ""),
+            pista.credit_text,
+        )
+
     yt_url = None
     if permitido:
         yt_url = subir_youtube_short(salida, seo, cfg)
@@ -614,6 +768,8 @@ def procesar_clip(origen: Path, cfg: dict[str, Any], estado: dict[str, Any]) -> 
         "seo_source": seo["source"],
         "youtube_url": yt_url,
         "cuota_estado": motivo_cuota,
+        "musica": str(pista.path) if pista.path else None,
+        "soundcloud_credito": pista.credit_text or None,
         "fecha": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     guardar_estado(estado)
@@ -622,8 +778,17 @@ def procesar_clip(origen: Path, cfg: dict[str, Any], estado: dict[str, Any]) -> 
 def ejecutar_chequeo(cfg: dict[str, Any]) -> int:
     print(f"=== VANTS Clipper v{APP_VERSION} · Chequeo de entorno ===")
     print(f"Python:          {sys.version.split()[0]}")
-    print(f"ffmpeg:          {shutil.which('ffmpeg') or 'NO ENCONTRADO (winget install Gyan.FFmpeg)'}")
+    ffmpeg_bin = shutil.which("ffmpeg")
+    print(f"ffmpeg:          {ffmpeg_bin or 'NO ENCONTRADO (winget install Gyan.FFmpeg)'}")
     print(f"streamlink:      {shutil.which('streamlink') or 'opcional (pip install streamlink)'}")
+
+    ir_cfg = cfg.get("instant_replay") or {}
+    enc = instant_replay.detectar_encoder_gpu(ffmpeg_bin, str(ir_cfg.get("encoder") or "auto")) if ffmpeg_bin else "N/A"
+    cap = instant_replay.detectar_captura_pantalla(ffmpeg_bin, str(ir_cfg.get("captura") or "auto")) if ffmpeg_bin else "N/A"
+    hotkey_lbl = str(ir_cfg.get("hotkey") or "F8")
+    dur_buf = int(ir_cfg.get("duracion_seg") or 30)
+    print(f"Instant Replay:  {'ACTIVO' if ir_cfg.get('activo') else 'Listo (--instant-replay)'} · Hotkey [{hotkey_lbl}] · Buffer {dur_buf}s · Captura {cap} · Encoder {enc}")
+
     carpetas = detectar_carpetas_cortex(cfg)
     if carpetas:
         for c in carpetas:
@@ -631,6 +796,21 @@ def ejecutar_chequeo(cfg: dict[str, Any]) -> int:
             print(f"Carpeta clips:   OK -> {c} ({len(clips)} clips encontrados)")
     else:
         print(f"Carpeta clips:   NO ENCONTRADA (configurado: {cfg.get('cortex_clip_dir')})")
+
+    carpetas_medal = medal_client.detectar_carpetas_medal(cfg)
+    medal_key = bool(medal_client.obtener_api_key_medal(cfg))
+    print(f"Medal.tv local:  {', '.join(str(p) for p in carpetas_medal) if carpetas_medal else 'No detectada (opcional)'}")
+    print(f"Medal Dev API:   {'OK (MEDAL_API_KEY activa)' if medal_key else 'Opcional (define MEDAL_API_KEY + medal.user_id)'}")
+
+    sc_cfg = cfg.get("soundcloud") or {}
+    pistas = soundcloud_client.listar_pistas_locales(cfg, BASE_DIR)
+    sc_api = soundcloud_client.tiene_credenciales_api_soundcloud(cfg)
+    print(
+        f"SoundCloud:      {'ACTIVO' if sc_cfg.get('activo') else 'Listo (activa soundcloud.activo en config.json)'} · "
+        f"oEmbed 0-key OK · {len(pistas)} pistas locales en {soundcloud_client.carpeta_musica_local(cfg, BASE_DIR).name}/ · "
+        f"API OAuth 2.1 {'OK' if sc_api else 'opcional'}"
+    )
+
     riot = localizar_riot_client(cfg)
     print(f"VALORANT (Riot): {riot or 'No detectado automáticamente'} ({' '.join(RIOT_LAUNCH_ARGS)})")
     yt_sec = BASE_DIR / str(((cfg.get("plataformas") or {}).get("youtube") or {}).get("client_secrets") or "yt_client_secret.json")
@@ -648,8 +828,29 @@ def ejecutar_chequeo(cfg: dict[str, Any]) -> int:
     return 0
 
 
-def vigilar_cortex(cfg: dict[str, Any]) -> None:
+def vigilar_cortex(
+    cfg: dict[str, Any],
+    activar_replay: bool = False,
+    hotkey_override: str = "",
+    sincronizar_medal: bool = False,
+) -> None:
     estado = cargar_estado()
+    recorder: instant_replay.InstantReplayRecorder | None = None
+
+    ir_cfg = dict(cfg.get("instant_replay") or {})
+    if hotkey_override:
+        ir_cfg["hotkey"] = hotkey_override
+    if activar_replay or ir_cfg.get("activo", False):
+        cfg_con_replay = {**cfg, "instant_replay": ir_cfg}
+        REPLAY_DIR.mkdir(parents=True, exist_ok=True)
+        recorder = instant_replay.InstantReplayRecorder(cfg_con_replay, REPLAY_DIR)
+        recorder.iniciar(registrar_hotkey=True)
+
+    medal_cfg = cfg.get("medal") or {}
+    medal_sync_on = bool(sincronizar_medal or medal_cfg.get("sync_api_activo", False))
+    medal_intervalo = max(30, int(medal_cfg.get("intervalo_sync_seg") or 180))
+    ultimo_sync_medal = 0.0
+
     carpetas = detectar_carpetas_cortex(cfg)
     if not carpetas:
         print("[VANTS Clipper] No se encontró ninguna carpeta de clips todavía. Revisaré cada 5s...")
@@ -663,24 +864,50 @@ def vigilar_cortex(cfg: dict[str, Any]) -> None:
             carpetas = detectar_carpetas_cortex(cfg)
             for carpeta in carpetas:
                 for p in sorted(carpeta.rglob("*"), key=lambda x: x.stat().st_mtime if x.exists() else 0):
-                    if p.is_file() and p.suffix.lower() in VIDEO_EXTS:
+                    if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in VIDEO_EXTS:
                         if huella_archivo(p) not in estado.get("procesados", {}):
                             try:
                                 procesar_clip(p, cfg, estado)
                             except Exception as e:
                                 print(f"[Error] Procesando {p.name}: {e}")
+
+            if medal_sync_on and (time.time() - ultimo_sync_medal) >= medal_intervalo:
+                ultimo_sync_medal = time.time()
+                try:
+                    medal_client.sincronizar_clips_medal(
+                        cfg,
+                        estado,
+                        publicar_vants_fn=publicar_en_vants,
+                        notificar_bot_fn=notificar_vantsbot,
+                        guardar_estado_fn=guardar_estado,
+                    )
+                except Exception as e:
+                    print(f"[Medal API] Sincronización omitida ({e})")
+
             time.sleep(5)
     except KeyboardInterrupt:
         print("\n[VANTS Clipper] Detenido por el usuario.")
+    finally:
+        if recorder:
+            recorder.detener()
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="VANTS Clipper · Razer Cortex + VALORANT + vidIQ + YouTube Shorts")
-    parser.add_argument("--chequeo", action="store_true", help="Verifica ffmpeg, Razer Cortex, VALORANT, YouTube, cuota VANTS y actualizaciones")
+    parser = argparse.ArgumentParser(
+        description="VANTS Clipper · Instant Replay (F8) + Medal.tv + SoundCloud + Razer Cortex + YouTube Shorts"
+    )
+    parser.add_argument("--chequeo", action="store_true", help="Verifica ffmpeg, GPU, Instant Replay, Medal, SoundCloud, VALORANT y cuota VANTS")
     parser.add_argument("--check-update", action="store_true", help="Comprueba e instala si hay nueva versión en GitHub Releases")
     parser.add_argument("--no-auto-update", action="store_true", help="Desactiva la comprobación automática de actualizaciones al iniciar")
     parser.add_argument("--launch-valorant", action="store_true", help="Lanza VALORANT (--launch-product=valorant --launch-patchline=live) y vigila clips")
+    parser.add_argument("--instant-replay", action="store_true", help="Activa el buffer circular GPU estilo Medal con hotkey global (por defecto F8)")
+    parser.add_argument("--hotkey", type=str, default="", help="Tecla para guardar Instant Replay (ej. F8, F9, Alt+F8)")
+    parser.add_argument("--listar-audio", action="store_true", help="Lista dispositivos de audio DirectShow disponibles en Windows para Instant Replay")
+    parser.add_argument("--sync-medal", action="store_true", help="Sincroniza ahora los últimos clips públicos desde Medal Developer API (MEDAL_API_KEY)")
+    parser.add_argument("--soundcloud-info", type=str, default="", help="Consulta metadatos y crédito DMCA-safe vía SoundCloud oEmbed (sin API key)")
+    parser.add_argument("--soundcloud-search", type=str, default="", help="Busca pistas descargables en SoundCloud API (requiere SOUNDCLOUD_CLIENT_ID/SECRET)")
     parser.add_argument("--test-convert", type=str, default="", help="Convierte un vídeo de prueba a 9:16 sin subirlo")
+    parser.add_argument("--music", type=str, default="", help="Pista de audio local opcional para probar mezcla + ducking junto a --test-convert")
     args = parser.parse_args()
 
     cfg = cargar_config()
@@ -688,6 +915,48 @@ def main() -> int:
         upd = comprobar_actualizacion(cfg, auto_instalar=True)
         print(json.dumps(upd, ensure_ascii=False))
         return 0
+
+    if args.listar_audio:
+        devs = instant_replay.listar_dispositivos_audio_dshow()
+        if not devs:
+            print("No se detectaron dispositivos DirectShow (solo Windows con ffmpeg instalado).")
+        else:
+            print("Dispositivos de audio detectados para instant_replay.audio_dispositivo / mic_dispositivo:")
+            for d in devs:
+                print(f"  - {d}")
+        return 0
+
+    if args.soundcloud_info:
+        meta = soundcloud_client.obtener_oembed_soundcloud(args.soundcloud_info)
+        if not meta:
+            print("No se pudo obtener oEmbed. Verifica que sea una URL pública válida de soundcloud.com.")
+            return 1
+        meta["credito"] = soundcloud_client.formatear_credito_soundcloud(meta)
+        print(json.dumps(meta, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.soundcloud_search:
+        tracks = soundcloud_client.buscar_tracks_soundcloud(
+            args.soundcloud_search,
+            cfg,
+            BASE_DIR,
+            solo_descargables=True,
+            limit=10,
+        )
+        print(json.dumps(tracks, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.sync_medal:
+        estado = cargar_estado()
+        res = medal_client.sincronizar_clips_medal(
+            cfg,
+            estado,
+            publicar_vants_fn=publicar_en_vants,
+            notificar_bot_fn=notificar_vantsbot,
+            guardar_estado_fn=guardar_estado,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
 
     if args.chequeo:
         return ejecutar_chequeo(cfg)
@@ -703,15 +972,32 @@ def main() -> int:
         if not src.is_file():
             print(f"No existe el archivo: {src}")
             return 1
+        sc_cfg = cfg.get("soundcloud") or {}
+        music_arg = Path(args.music).expanduser().resolve() if args.music else None
+        if music_arg and not music_arg.is_file():
+            print(f"No existe la pista de audio: {music_arg}")
+            return 1
         dst = VERTICAL_DIR / f"test_{src.stem}_9x16.mp4"
-        convertir_vertical_9_16(src, dst, duracion_max=min(59, int(cfg.get("duracion_max") or 59)))
+        convertir_vertical_9_16(
+            src,
+            dst,
+            duracion_max=min(59, int(cfg.get("duracion_max") or 59)),
+            musica_path=music_arg,
+            volumen_musica=float(sc_cfg.get("volumen_musica") or 0.22),
+            ducking=bool(sc_cfg.get("ducking", True)),
+        )
         print(f"OK -> {dst}")
         return 0
 
     if args.launch_valorant or (cfg.get("valorant") or {}).get("lanzar_con_clipper"):
         lanzar_valorant(cfg)
 
-    vigilar_cortex(cfg)
+    vigilar_cortex(
+        cfg,
+        activar_replay=args.instant_replay,
+        hotkey_override=args.hotkey,
+        sincronizar_medal=False,
+    )
     return 0
 
 
