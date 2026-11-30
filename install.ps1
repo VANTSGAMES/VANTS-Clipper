@@ -1,8 +1,8 @@
 # Instalador oficial público de VANTS Clipper para Windows (1 línea en PowerShell):
-#   irm https://raw.githubusercontent.com/VANTSGAMES/Clipper-Releases/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/feispla/Clipper-Releases/main/install.ps1 | iex
 $ErrorActionPreference = "Stop"
 
-$repo = "VANTSGAMES/Clipper-Releases"
+$repo = "feispla/Clipper-Releases"
 Write-Host "=== Instalando VANTS Clipper (VANTS GAMES) ===" -ForegroundColor Cyan
 
 $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers @{ "User-Agent" = "VANTS-Clipper-Installer" }

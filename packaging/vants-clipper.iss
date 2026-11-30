@@ -3,7 +3,7 @@
   #define MyAppVersion "1.0.0"
 #endif
 #define MyAppPublisher "VANTS GAMES"
-#define MyAppURL "https://github.com/VANTSGAMES/Clipper-Releases"
+#define MyAppURL "https://github.com/feispla/Clipper-Releases"
 #define MyAppExeName "VANTS-Clipper.exe"
 
 [Setup]
