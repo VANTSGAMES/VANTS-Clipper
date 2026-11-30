@@ -17,8 +17,8 @@ jobs:
   build-windows-installer:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -120,7 +120,7 @@ jobs:
           "@ | Out-File -Encoding utf8 "$outDir/VANTSGAMES.VANTSClipper.locale.en-US.yaml"
 
       - name: Publicar en GitHub Releases (repo privado)
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
           name: VANTS Clipper ${{ steps.ver.outputs.tag }}
@@ -150,7 +150,7 @@ jobs:
 
       - name: Publicar instalador en repo público VANTSGAMES/VANTS-Clipper-Releases
         if: steps.winget_check.outputs.public_enabled == 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           repository: VANTSGAMES/VANTS-Clipper-Releases
           token: ${{ secrets.RELEASES_GITHUB_TOKEN || secrets.WINGET_GITHUB_TOKEN }}
