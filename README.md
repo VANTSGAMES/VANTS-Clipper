@@ -29,6 +29,11 @@ Agente de escritorio para Windows del ecosistema **VANTS GAMES** con **Instant R
 
 ## Instalación
 
+### Instalador rápido Windows (PowerShell, repo público de releases)
+```powershell
+irm https://raw.githubusercontent.com/VANTSGAMES/VANTS-Clipper-Releases/main/install.ps1 | iex
+```
+
 ### Vía WinGet (Windows)
 ```powershell
 winget install VANTSGAMES.VANTSClipper

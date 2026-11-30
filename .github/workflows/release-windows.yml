@@ -68,7 +68,8 @@ jobs:
 
           $outDir = "release/winget"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          $url = "https://github.com/VANTSGAMES/VANTS-Clipper/releases/download/$tag/VANTS-Clipper-Setup-$v.exe"
+          $publicRepo = "VANTSGAMES/VANTS-Clipper-Releases"
+          $url = "https://github.com/$publicRepo/releases/download/$tag/VANTS-Clipper-Setup-$v.exe"
 
           @"
           PackageIdentifier: VANTSGAMES.VANTSClipper
@@ -101,23 +102,24 @@ jobs:
           PackageLocale: en-US
           Publisher: VANTS GAMES
           PublisherUrl: https://vants.cc
-          PublisherSupportUrl: https://github.com/VANTSGAMES/VANTS-Clipper/issues
+          PublisherSupportUrl: https://github.com/$publicRepo/issues
           PrivacyUrl: https://vants.cc/privacidad
           PackageName: VANTS Clipper
-          PackageUrl: https://github.com/VANTSGAMES/VANTS-Clipper
+          PackageUrl: https://github.com/$publicRepo
           License: MIT
-          ShortDescription: Automatic Razer Cortex & VALORANT clip agent with 9:16 Shorts conversion, vidIQ SEO, and YouTube upload.
+          ShortDescription: Instant Replay (F8), Medal Auto-Clipping, VALORANT beat-sync montage editor, SoundCloud audio mixing, and YouTube Shorts agent.
           Tags:
             - gaming
             - valorant
-            - razer-cortex
+            - medal
+            - soundcloud
             - youtube-shorts
             - vants
           ManifestType: defaultLocale
           ManifestVersion: 1.9.0
           "@ | Out-File -Encoding utf8 "$outDir/VANTSGAMES.VANTSClipper.locale.en-US.yaml"
 
-      - name: Publicar en GitHub Releases
+      - name: Publicar en GitHub Releases (repo privado)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
@@ -128,22 +130,45 @@ jobs:
             release/SHA256SUMS.txt
             release/winget/*.yaml
 
-      - name: Comprobar token WinGet
+      - name: Comprobar token público (RELEASES_GITHUB_TOKEN / WINGET_GITHUB_TOKEN)
         id: winget_check
         shell: pwsh
         env:
+          PUB_TOKEN: ${{ secrets.RELEASES_GITHUB_TOKEN || secrets.WINGET_GITHUB_TOKEN }}
           WINGET_TOKEN: ${{ secrets.WINGET_GITHUB_TOKEN }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:PUB_TOKEN)) {
+            "public_enabled=false" >> $env:GITHUB_OUTPUT
+          } else {
+            "public_enabled=true" >> $env:GITHUB_OUTPUT
+          }
           if ([string]::IsNullOrWhiteSpace($env:WINGET_TOKEN)) {
             "enabled=false" >> $env:GITHUB_OUTPUT
           } else {
             "enabled=true" >> $env:GITHUB_OUTPUT
           }
 
+      - name: Publicar instalador en repo público VANTSGAMES/VANTS-Clipper-Releases
+        if: steps.winget_check.outputs.public_enabled == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          repository: VANTSGAMES/VANTS-Clipper-Releases
+          token: ${{ secrets.RELEASES_GITHUB_TOKEN || secrets.WINGET_GITHUB_TOKEN }}
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: VANTS Clipper ${{ steps.ver.outputs.tag }}
+          body: "Instalador oficial público de VANTS Clipper ${{ steps.ver.outputs.tag }} para Windows."
+          files: |
+            release/VANTS-Clipper-Setup-*.exe
+            release/SHA256SUMS.txt
+            release/winget/*.yaml
+
       - name: Enviar actualización automática a microsoft/winget-pkgs (si existe WINGET_GITHUB_TOKEN)
         if: steps.winget_check.outputs.enabled == 'true'
+        continue-on-error: true
         uses: vedantmgoyal9/winget-releaser@main
         with:
           identifier: VANTSGAMES.VANTSClipper
+          release-repository: VANTSGAMES/VANTS-Clipper-Releases
+          release-tag: ${{ steps.ver.outputs.tag }}
           token: ${{ secrets.WINGET_GITHUB_TOKEN }}
           installers-regex: 'VANTS-Clipper-Setup-.*\.exe$'

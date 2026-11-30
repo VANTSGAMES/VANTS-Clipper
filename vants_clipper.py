@@ -42,7 +42,7 @@ import soundcloud_client
 import valorant_editor
 
 APP_VERSION = "1.3.0"
-GITHUB_RELEASES_API = "https://api.github.com/repos/VANTSGAMES/VANTS-Clipper/releases/latest"
+GITHUB_RELEASES_API = "https://api.github.com/repos/VANTSGAMES/VANTS-Clipper-Releases/releases/latest"
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -83,7 +83,7 @@ def comprobar_actualizacion(cfg: dict[str, Any], auto_instalar: bool = True) -> 
         if not tag:
             return info
         info["ultima"] = tag
-        info["url"] = rel.get("html_url") or "https://github.com/VANTSGAMES/VANTS-Clipper/releases/latest"
+        info["url"] = rel.get("html_url") or "https://github.com/VANTSGAMES/VANTS-Clipper-Releases/releases/latest"
         if version_a_tupla(tag) <= version_a_tupla(APP_VERSION):
             return info
 
