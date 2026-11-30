@@ -45,6 +45,18 @@ jobs:
         run: |
           pyinstaller --onefile --name VANTS-Clipper --console vants_clipper.py
 
+      - name: Verificar VANTS-Clipper.exe compilado antes de empaquetar
+        shell: pwsh
+        run: |
+          $bin = "dist\VANTS-Clipper.exe"
+          if (!(Test-Path $bin)) { throw "No se generó $bin" }
+          if ((Get-Item $bin).Length -lt 1MB) { throw "$bin es demasiado pequeño (posible build corrupto)" }
+          python -m json.tool config.json > $null
+          if ($LASTEXITCODE -ne 0) { throw "config.json inválido" }
+          & $bin --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Smoke test falló: VANTS-Clipper.exe --help devolvió código $LASTEXITCODE" }
+          Write-Host "OK: VANTS-Clipper.exe arranca correctamente sin módulos faltantes."
+
       - name: Empaquetar instalador silencioso con Inno Setup
         shell: pwsh
         run: |
