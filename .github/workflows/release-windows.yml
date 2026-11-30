@@ -80,7 +80,7 @@ jobs:
 
           $outDir = "release/winget"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          $publicRepo = "VANTSGAMES/VANTS-Clipper-Releases"
+          $publicRepo = "VANTSGAMES/Clipper-Releases"
           $url = "https://github.com/$publicRepo/releases/download/$tag/VANTS-Clipper-Setup-$v.exe"
 
           @"
@@ -160,11 +160,11 @@ jobs:
             "enabled=true" >> $env:GITHUB_OUTPUT
           }
 
-      - name: Publicar instalador en repo público VANTSGAMES/VANTS-Clipper-Releases
+      - name: Publicar instalador en repo público VANTSGAMES/Clipper-Releases
         if: steps.winget_check.outputs.public_enabled == 'true'
         uses: softprops/action-gh-release@v3
         with:
-          repository: VANTSGAMES/VANTS-Clipper-Releases
+          repository: VANTSGAMES/Clipper-Releases
           token: ${{ secrets.RELEASES_GITHUB_TOKEN || secrets.WINGET_GITHUB_TOKEN }}
           tag_name: ${{ steps.ver.outputs.tag }}
           name: VANTS Clipper ${{ steps.ver.outputs.tag }}
@@ -180,7 +180,7 @@ jobs:
         uses: vedantmgoyal9/winget-releaser@main
         with:
           identifier: VANTSGAMES.VANTSClipper
-          release-repository: VANTSGAMES/VANTS-Clipper-Releases
+          release-repository: VANTSGAMES/Clipper-Releases
           release-tag: ${{ steps.ver.outputs.tag }}
           token: ${{ secrets.WINGET_GITHUB_TOKEN }}
           installers-regex: 'VANTS-Clipper-Setup-.*\.exe$'
