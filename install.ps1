@@ -1,63 +1,69 @@
-# Instalador oficial público de VANTS Clipper para Windows (1 línea en PowerShell):
-#   irm https://raw.githubusercontent.com/feispla/Clipper-Releases/main/install.ps1 | iex
+# Instalador oficial unificado de VANTS GAMES para Windows (1 línea en PowerShell):
+#   irm https://raw.githubusercontent.com/feispla/Vants-Releases/main/install.ps1 | iex
+# Instala:
+#   1) VANTS PC Launcher (última release v*)
+#   2) VANTS Clipper (última release clipper-v*)
 $ErrorActionPreference = "Stop"
 
-$repo = "feispla/Clipper-Releases"
-Write-Host "=== Instalando VANTS Clipper (VANTS GAMES) ===" -ForegroundColor Cyan
-
-$release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers @{ "User-Agent" = "VANTS-Clipper-Installer" }
-$asset = $release.assets | Where-Object { $_.name -like "VANTS-Clipper-Setup-*.exe" } | Select-Object -First 1
-$shaAsset = $release.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" } | Select-Object -First 1
-
-if (-not $asset) {
-  throw "No se encontró VANTS-Clipper-Setup-*.exe en la última release pública de $repo."
-}
-
-$tmpDir = Join-Path $env:TEMP "vants-clipper-install"
+$repo = "feispla/Vants-Releases"
+$headers = @{ "User-Agent" = "VANTS-Unified-Installer" }
+$tmpDir = Join-Path $env:TEMP "vants-unified-install"
 New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
-$tmpExe = Join-Path $tmpDir $asset.name
 
-Write-Host "Descargando $($asset.name) ($($release.tag_name))..." -ForegroundColor White
-Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmpExe
+function Install-FromRelease {
+  param(
+    [string]$Label,
+    [object]$Release,
+    [string]$AssetPattern,
+    [string[]]$ShaNames,
+    [string[]]$SilentArgs
+  )
+  if (-not $Release) {
+    Write-Host "Aviso: no se encontró release pública para $Label en $repo." -ForegroundColor Yellow
+    return $false
+  }
+  $asset = $Release.assets | Where-Object { $_.name -like $AssetPattern } | Select-Object -First 1
+  if (-not $asset) {
+    Write-Host "Aviso: no se encontró instalador ($AssetPattern) en $($Release.tag_name)." -ForegroundColor Yellow
+    return $false
+  }
+  $shaAsset = $Release.assets | Where-Object { $ShaNames -contains $_.name } | Select-Object -First 1
+  $tmpExe = Join-Path $tmpDir $asset.name
 
-if ($shaAsset) {
-  $shaContent = (Invoke-WebRequest -Uri $shaAsset.browser_download_url -UseBasicParsing).Content
-  $expectedLine = ($shaContent -split "`r?`n") | Where-Object { $_ -match [regex]::Escape($asset.name) } | Select-Object -First 1
-  if ($expectedLine) {
-    $expectedHash = ($expectedLine.Trim() -split "\s+")[0].ToUpper()
-    $actualHash = (Get-FileHash $tmpExe -Algorithm SHA256).Hash.ToUpper()
-    if ($actualHash -ne $expectedHash) {
-      throw "Verificación SHA-256 fallida (esperado $expectedHash, obtenido $actualHash). Instalación abortada."
+  Write-Host "Descargando $Label ($($asset.name) · $($Release.tag_name))..." -ForegroundColor White
+  Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmpExe
+
+  if ($shaAsset) {
+    $shaContent = (Invoke-WebRequest -Uri $shaAsset.browser_download_url -UseBasicParsing).Content
+    $expectedLine = ($shaContent -split "`r?`n") | Where-Object { $_ -match [regex]::Escape($asset.name) } | Select-Object -First 1
+    if ($expectedLine) {
+      $expectedHash = ($expectedLine.Trim() -split "\s+")[0].ToUpper()
+      $actualHash = (Get-FileHash $tmpExe -Algorithm SHA256).Hash.ToUpper()
+      if ($actualHash -ne $expectedHash) {
+        throw "Verificación SHA-256 fallida para $($asset.name) (esperado $expectedHash, obtenido $actualHash)."
+      }
+      Write-Host "SHA-256 verificado para $($asset.name)." -ForegroundColor DarkGreen
     }
-    Write-Host "SHA-256 verificado correctamente." -ForegroundColor DarkGreen
   }
+
+  Write-Host "Instalando $Label en silencio..." -ForegroundColor White
+  Start-Process -FilePath $tmpExe -ArgumentList $SilentArgs -Wait
+  Write-Host "OK: $Label ($($Release.tag_name)) instalado." -ForegroundColor Green
+  return $true
 }
 
-Write-Host "Ejecutando instalador silencioso..." -ForegroundColor White
-Start-Process -FilePath $tmpExe -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
+Write-Host "=== Instalando Suite VANTS GAMES (Launcher + Clipper) ===" -ForegroundColor Cyan
+$releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases?per_page=30" -Headers $headers
 
-$installDir = Join-Path $env:LOCALAPPDATA "VANTSGAMES\VANTS-Clipper"
-$exePath = Join-Path $installDir "VANTS-Clipper.exe"
+$launcherRel = $releases | Where-Object { -not $_.draft -and $_.tag_name -match '^v\d' } | Select-Object -First 1
+$clipperRel  = $releases | Where-Object { -not $_.draft -and $_.tag_name -like 'clipper-v*' } | Select-Object -First 1
 
-# Agregar la carpeta al PATH del usuario para poder ejecutar `VANTS-Clipper` desde cualquier PowerShell
-if (Test-Path $installDir) {
-  $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-  $entries = @()
-  if ($userPath) { $entries = $userPath -split ";" | Where-Object { $_ -ne "" } }
-  if (-not ($entries | Where-Object { $_.TrimEnd("\") -ieq $installDir.TrimEnd("\") })) {
-    $newPath = ($entries + $installDir) -join ";"
-    [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-    $env:Path = "$env:Path;$installDir"
-    Write-Host "Agregado al PATH del usuario: $installDir" -ForegroundColor DarkCyan
-  }
+Install-FromRelease -Label "VANTS Launcher" -Release $launcherRel -AssetPattern "VANTS-Setup-*.exe" -ShaNames @("SHA256SUMS.txt") -SilentArgs @("/S") | Out-Null
+Install-FromRelease -Label "VANTS Clipper"  -Release $clipperRel  -AssetPattern "VANTS-Clipper-Setup-*.exe" -ShaNames @("CLIPPER-SHA256SUMS.txt", "SHA256SUMS.txt") -SilentArgs @("/VERYSILENT", "/NORESTART") | Out-Null
+
+$appExe = Join-Path $env:LOCALAPPDATA "Programs\VANTS\VANTS.exe"
+if (Test-Path $appExe) {
+  Write-Host "Abriendo VANTS PC Launcher..." -ForegroundColor Cyan
+  Start-Process -FilePath $appExe
 }
-
-Write-Host ""
-Write-Host "Listo. VANTS Clipper $($release.tag_name) instalado en:" -ForegroundColor Green
-Write-Host "  $exePath" -ForegroundColor Yellow
-Write-Host ""
-Write-Host "Comandos rápidos:" -ForegroundColor Cyan
-Write-Host "  VANTS-Clipper --chequeo"
-Write-Host "  VANTS-Clipper --instant-replay --hotkey F8"
-Write-Host "  VANTS-Clipper --medal-event 1 --duration 30 --delay-ms 5000"
-Write-Host "  VANTS-Clipper --soundcloud-info `"https://soundcloud.com/forss/flickermood`""
+Write-Host "=== Instalación completada ===" -ForegroundColor Green

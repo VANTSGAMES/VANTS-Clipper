@@ -31,7 +31,7 @@ Agente de escritorio para Windows del ecosistema **VANTS GAMES** con **Instant R
 
 ### Instalador rápido Windows (PowerShell, repo público de releases)
 ```powershell
-irm https://raw.githubusercontent.com/feispla/Clipper-Releases/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/feispla/Vants-Releases/main/install.ps1 | iex
 ```
 
 ### Vía WinGet (Windows)

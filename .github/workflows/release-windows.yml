@@ -77,11 +77,13 @@ jobs:
           if (!(Test-Path $exe)) { throw "No se generó $exe" }
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToUpper()
           "$hash  VANTS-Clipper-Setup-$v.exe" | Out-File -Encoding utf8 "release/SHA256SUMS.txt"
+          "$hash  VANTS-Clipper-Setup-$v.exe" | Out-File -Encoding utf8 "release/CLIPPER-SHA256SUMS.txt"
 
           $outDir = "release/winget"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          $publicRepo = "feispla/Clipper-Releases"
-          $url = "https://github.com/$publicRepo/releases/download/$tag/VANTS-Clipper-Setup-$v.exe"
+          $publicRepo = "feispla/Vants-Releases"
+          $publicTag = "clipper-$tag"
+          $url = "https://github.com/$publicRepo/releases/download/$publicTag/VANTS-Clipper-Setup-$v.exe"
 
           @"
           PackageIdentifier: VANTSGAMES.VANTSClipper
@@ -160,18 +162,19 @@ jobs:
             "enabled=true" >> $env:GITHUB_OUTPUT
           }
 
-      - name: Publicar instalador en repo público feispla/Clipper-Releases
+      - name: Publicar instalador en repo público unificado feispla/Vants-Releases
         if: steps.winget_check.outputs.public_enabled == 'true'
         uses: softprops/action-gh-release@v3
         with:
-          repository: feispla/Clipper-Releases
+          repository: feispla/Vants-Releases
           token: ${{ secrets.RELEASES_GITHUB_TOKEN || secrets.WINGET_GITHUB_TOKEN }}
-          tag_name: ${{ steps.ver.outputs.tag }}
+          tag_name: clipper-${{ steps.ver.outputs.tag }}
           name: VANTS Clipper ${{ steps.ver.outputs.tag }}
-          body: "Instalador oficial público de VANTS Clipper ${{ steps.ver.outputs.tag }} para Windows."
+          make_latest: "false"
+          body: "Instalador oficial público de VANTS Clipper ${{ steps.ver.outputs.tag }} para Windows (repo unificado VANTS Launcher + Clipper)."
           files: |
             release/VANTS-Clipper-Setup-*.exe
-            release/SHA256SUMS.txt
+            release/CLIPPER-SHA256SUMS.txt
             release/winget/*.yaml
 
       - name: Enviar actualización automática a microsoft/winget-pkgs (si existe WINGET_GITHUB_TOKEN)
@@ -180,7 +183,7 @@ jobs:
         uses: vedantmgoyal9/winget-releaser@main
         with:
           identifier: VANTSGAMES.VANTSClipper
-          release-repository: feispla/Clipper-Releases
-          release-tag: ${{ steps.ver.outputs.tag }}
+          release-repository: feispla/Vants-Releases
+          release-tag: clipper-${{ steps.ver.outputs.tag }}
           token: ${{ secrets.WINGET_GITHUB_TOKEN }}
           installers-regex: 'VANTS-Clipper-Setup-.*\.exe$'

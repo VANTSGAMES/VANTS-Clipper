@@ -41,8 +41,8 @@ import medal_client
 import soundcloud_client
 import valorant_editor
 
-APP_VERSION = "1.3.0"
-GITHUB_RELEASES_API = "https://api.github.com/repos/feispla/Clipper-Releases/releases/latest"
+APP_VERSION = "1.3.2"
+GITHUB_RELEASES_API = "https://api.github.com/repos/feispla/Vants-Releases/releases"
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -78,12 +78,22 @@ def comprobar_actualizacion(cfg: dict[str, Any], auto_instalar: bool = True) -> 
         r = requests.get(GITHUB_RELEASES_API, headers={"Accept": "application/vnd.github+json"}, timeout=8)
         if not r.ok:
             return info
-        rel = r.json()
-        tag = str(rel.get("tag_name") or "").lstrip("v").strip()
+        payload = r.json()
+        if isinstance(payload, list):
+            rel = next(
+                (item for item in payload if not item.get("draft") and str(item.get("tag_name") or "").startswith("clipper-v")),
+                None,
+            )
+            if not rel:
+                return info
+        else:
+            rel = payload
+        raw_tag = str(rel.get("tag_name") or "").strip()
+        tag = re.sub(r"^(?:clipper-)?v", "", raw_tag).strip()
         if not tag:
             return info
         info["ultima"] = tag
-        info["url"] = rel.get("html_url") or "https://github.com/feispla/Clipper-Releases/releases/latest"
+        info["url"] = rel.get("html_url") or "https://github.com/feispla/Vants-Releases/releases"
         if version_a_tupla(tag) <= version_a_tupla(APP_VERSION):
             return info
 
@@ -95,7 +105,7 @@ def comprobar_actualizacion(cfg: dict[str, Any], auto_instalar: bool = True) -> 
 
         assets = rel.get("assets") or []
         exe_asset = next((a for a in assets if str(a.get("name", "")).endswith(".exe")), None)
-        sha_asset = next((a for a in assets if str(a.get("name", "")) == "SHA256SUMS.txt"), None)
+        sha_asset = next((a for a in assets if str(a.get("name", "")) in ("CLIPPER-SHA256SUMS.txt", "SHA256SUMS.txt")), None)
         if not exe_asset or not exe_asset.get("browser_download_url"):
             return info
 
