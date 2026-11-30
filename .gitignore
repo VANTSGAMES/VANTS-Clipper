@@ -9,6 +9,7 @@ __pycache__/
 clips_originales/
 clips_verticales/
 clips_instant_replay/
+clips_editados/
 musica_clips/
 .replay_buffer/
 grabaciones/

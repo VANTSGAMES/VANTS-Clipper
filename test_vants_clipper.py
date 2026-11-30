@@ -1,9 +1,11 @@
 import base64
+import http.server
 import json
 import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -12,6 +14,7 @@ from unittest.mock import patch
 import instant_replay as ir
 import medal_client as mc
 import soundcloud_client as sc
+import valorant_editor as ve
 import vants_clipper as vc
 
 
@@ -479,6 +482,165 @@ class TestRealFFmpegPipelines(unittest.TestCase):
                 self.assertGreater(float(info["format"]["duration"]), 1.0)
             finally:
                 recorder.detener()
+
+    def test_real_valorant_edit_y_montaje_beat_sync(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            clip1 = root / "ace_ascent.mp4"
+            clip2 = root / "clutch_haven.mp4"
+            bgm = root / "drop_beat.mp3"
+
+            for idx, target in enumerate((clip1, clip2)):
+                freq = 600 if idx == 0 else 900
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=4",
+                        "-f", "lavfi", "-i", f"sine=frequency={freq}:sample_rate=48000:duration=4",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+                        str(target),
+                    ],
+                    check=True,
+                )
+
+            # Pista con pulsos de sub-graves claros cada ~0.8s
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi",
+                    "-i", "aevalsrc='0.7*sin(2*PI*90*t)*gt(mod(t,0.8),0.65)':s=44100:d=8",
+                    "-c:a", "libmp3lame", "-b:a", "128k",
+                    str(bgm),
+                ],
+                check=True,
+            )
+
+            beats, drop = ve.detectar_beats_audio(bgm, duracion_max=8.0)
+            self.assertGreaterEqual(len(beats), 3)
+            self.assertGreater(drop, 0.5)
+
+            # 1) Edit individual 16:9 (720p rápido para test) con intro kinetic + FX + outro
+            out_single = root / "single_16x9.mp4"
+            res_single = ve.editar_clip_valorant(
+                clip1,
+                out_single,
+                musica_path=bgm,
+                formato="16:9",
+                titulo="FEISS ACE ASCENT",
+                duracion_max=5,
+                cfg_edit={
+                    "resolucion_16_9": "1280x720",
+                    "fps": 30,
+                    "watermark": "FEISS",
+                    "autor": "@FEISS",
+                    "outro": True,
+                },
+            )
+            self.assertTrue(res_single["ok"])
+            self.assertTrue(out_single.is_file())
+            info_s = self._probe_streams(out_single)
+            v_s = [s for s in info_s["streams"] if s["codec_type"] == "video"][0]
+            self.assertEqual((v_s["width"], v_s["height"]), (1280, 720))
+            self.assertGreater(float(info_s["format"]["duration"]), 5.0)  # cuerpo + outro 2.2s
+
+            # 2) Montaje multi-clip 9:16 sincronizado al beat
+            out_montage = root / "montage_9x16.mp4"
+            res_m = ve.crear_montaje_valorant(
+                [clip1, clip2],
+                out_montage,
+                musica_path=bgm,
+                formato="9:16",
+                titulo="VANTS CLUTCH MODE ON",
+                duracion_objetivo=8.0,
+                cfg_edit={
+                    "fps": 30,
+                    "watermark": "FEISS",
+                    "autor": "@FEISS",
+                    "outro": True,
+                },
+            )
+            self.assertTrue(res_m["ok"])
+            self.assertEqual(res_m["clips_usados"], 2)
+            self.assertGreaterEqual(res_m["cortes_beat"], 1)
+            info_m = self._probe_streams(out_montage)
+            v_m = [s for s in info_m["streams"] if s["codec_type"] == "video"][0]
+            self.assertEqual((v_m["width"], v_m["height"]), (1080, 1920))
+            self.assertTrue(any(s["codec_type"] == "audio" for s in info_m["streams"]))
+
+
+class TestMedalAutoClippingLocal(unittest.TestCase):
+    def test_invocar_evento_medal_contra_servidor_local_y_errores(self):
+        recibido: dict = {}
+        siguiente_resp = {"status": 200, "body": {"success": True, "actionsCompleted": ["SaveClip"]}}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                recibido["path"] = self.path
+                recibido["publicKey"] = self.headers.get("publicKey")
+                recibido["body"] = json.loads(self.rfile.read(length).decode("utf-8"))
+                payload = json.dumps(siguiente_resp["body"]).encode("utf-8")
+                self.send_response(siguiente_resp["status"])
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        th = threading.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+        endpoint = f"http://127.0.0.1:{port}/api/v1/event/invoke"
+        try:
+            self.assertTrue(mc.verificar_medal_local("127.0.0.1", port)["activo"])
+
+            with patch.dict(os.environ, {"MEDAL_PUBLIC_KEY": "pub_demo_vants"}, clear=False):
+                # 1) Éxito real con actionsCompleted
+                res = mc.invocar_evento_medal(
+                    {},
+                    event_id="1",
+                    event_name="Ace VALORANT",
+                    duration=30,
+                    capture_delay_ms=15000,
+                    endpoint=endpoint,
+                )
+                self.assertTrue(res["ok"])
+                self.assertEqual(recibido["path"], "/api/v1/event/invoke")
+                self.assertEqual(recibido["publicKey"], "pub_demo_vants")
+                self.assertEqual(recibido["body"]["eventId"], "1")
+                self.assertEqual(recibido["body"]["clipOptions"], {"duration": 30, "captureDelayMs": 15000})
+
+                # 2) HTTP 200 con errorCode INACTIVE_GAME (según docs oficiales)
+                siguiente_resp["status"] = 200
+                siguiente_resp["body"] = {"success": False, "errorCode": "INACTIVE_GAME"}
+                res_inact = mc.invocar_evento_medal({}, event_id="1", endpoint=endpoint)
+                self.assertFalse(res_inact["ok"])
+                self.assertEqual(res_inact["errorCode"], "INACTIVE_GAME")
+
+                # 3) HTTP 200 con actionsCompleted vacío (evento desactivado en Medal)
+                siguiente_resp["body"] = {"success": True, "actionsCompleted": []}
+                res_off = mc.invocar_evento_medal({}, event_id="1", endpoint=endpoint)
+                self.assertFalse(res_off["ok"])
+                self.assertEqual(res_off["errorCode"], "EVENT_DISABLED_IN_MEDAL")
+
+                # 4) HTTP 400 MISSING_GAME_ID
+                siguiente_resp["status"] = 400
+                siguiente_resp["body"] = {"errorCode": "MISSING_GAME_ID"}
+                res_400 = mc.invocar_evento_medal({}, event_id="1", endpoint=endpoint)
+                self.assertFalse(res_400["ok"])
+                self.assertEqual(res_400["errorCode"], "MISSING_GAME_ID")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        # Sin clave pública
+        with patch.dict(os.environ, {"MEDAL_PUBLIC_KEY": ""}, clear=False):
+            res_no_key = mc.invocar_evento_medal({}, event_id="1", endpoint=endpoint)
+            self.assertFalse(res_no_key["ok"])
+            self.assertEqual(res_no_key["errorCode"], "MISSING_PUBLIC_KEY")
 
 
 if __name__ == "__main__":

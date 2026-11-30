@@ -2,7 +2,10 @@
 Integración de Medal.tv para VANTS Clipper:
 1. Autodetección de la carpeta local de clips de Medal (leyendo settings.json de Medal
    y rutas predeterminadas en Windows).
-2. Cliente oficial de Medal.tv Developer API (`https://developers.medal.tv/v1/latest`)
+2. Cliente oficial de Medal Auto-Clipping Local API (`POST http://localhost:12665/api/v1/event/invoke`)
+   usando `MEDAL_PUBLIC_KEY` (header `publicKey`) para disparar clips/capturas directamente
+   en tu Medal Desktop instalado.
+3. Cliente oficial de Medal.tv Developer API (`https://developers.medal.tv/v1/latest`)
    usando la variable de entorno `MEDAL_API_KEY` (sin secretos en Git).
 """
 
@@ -10,8 +13,11 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 from pathlib import Path
 from typing import Any, Callable
+from urllib.error import HTTPError, URLError
+from urllib.request import Request as UrlRequest, urlopen
 
 try:
     import requests
@@ -19,6 +25,9 @@ except ImportError:
     requests = None
 
 MEDAL_API_BASE = "https://developers.medal.tv"
+MEDAL_LOCAL_API_HOST = "127.0.0.1"
+MEDAL_LOCAL_API_PORT = 12665
+MEDAL_LOCAL_API_URL = f"http://localhost:{MEDAL_LOCAL_API_PORT}/api/v1/event/invoke"
 
 # Claves frecuentes donde Medal guarda la ruta de clips en su settings.json local
 _MEDAL_SETTINGS_KEYS = {
@@ -102,6 +111,212 @@ def obtener_api_key_medal(cfg: dict[str, Any]) -> str:
     medal_cfg = cfg.get("medal") or {}
     env_name = str(medal_cfg.get("env_api_key") or "MEDAL_API_KEY").strip() or "MEDAL_API_KEY"
     return (os.environ.get(env_name) or "").strip()
+
+
+def obtener_public_key_medal(cfg: dict[str, Any]) -> str:
+    """Obtiene la `publicKey` de Auto-Clipping generada en Medal Developer Portal."""
+    medal_cfg = cfg.get("medal") or {}
+    env_name = str(medal_cfg.get("env_public_key") or "MEDAL_PUBLIC_KEY").strip() or "MEDAL_PUBLIC_KEY"
+    return (os.environ.get(env_name) or "").strip()
+
+
+def verificar_medal_local(
+    host: str = MEDAL_LOCAL_API_HOST,
+    port: int = MEDAL_LOCAL_API_PORT,
+    timeout: float = 1.0,
+) -> dict[str, Any]:
+    """Comprueba mediante TCP si Medal Desktop está escuchando en `localhost:12665`."""
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return {
+                "activo": True,
+                "endpoint": f"http://localhost:{int(port)}/api/v1/event/invoke",
+                "detalle": "Medal Desktop escuchando en localhost:12665",
+            }
+    except OSError:
+        return {
+            "activo": False,
+            "endpoint": f"http://localhost:{int(port)}/api/v1/event/invoke",
+            "detalle": "Medal no está escuchando en localhost:12665 (abre Medal en este PC)",
+        }
+
+
+def _interpretar_respuesta_medal_local(status_code: int, body: dict[str, Any]) -> dict[str, Any]:
+    """Interpreta la respuesta oficial de `POST /api/v1/event/invoke` según docs.medal.tv."""
+    err_code = str(body.get("errorCode") or "").strip()
+    success = bool(body.get("success", False))
+    actions = body.get("actionsCompleted")
+    if not isinstance(actions, list):
+        actions = []
+
+    if status_code == 400:
+        if err_code == "MISSING_GAME_ID":
+            msg = "Medal no pudo identificar el juego desde publicKey. Verifica MEDAL_PUBLIC_KEY en Medal Developer Portal."
+        else:
+            msg = f"Petición inválida para Medal Auto-Clipping ({err_code or 'INVALID_MODEL'})."
+        return {"ok": False, "status": status_code, "errorCode": err_code or "BAD_REQUEST", "actionsCompleted": actions, "mensaje": msg, "raw": body}
+
+    if status_code != 200:
+        return {
+            "ok": False,
+            "status": status_code,
+            "errorCode": err_code or f"HTTP_{status_code}",
+            "actionsCompleted": actions,
+            "mensaje": f"Medal respondió HTTP {status_code}.",
+            "raw": body,
+        }
+
+    # Según documentación oficial: Medal responde 200 incluso con errorCode
+    if err_code == "INACTIVE_GAME":
+        return {
+            "ok": False,
+            "status": 200,
+            "errorCode": err_code,
+            "actionsCompleted": actions,
+            "mensaje": "Medal no está grabando ningún juego/pantalla activa. Pulsa 'Grabar mi pantalla' en Medal o abre el juego.",
+            "raw": body,
+        }
+    if err_code == "UNSUPPORTED_CATEGORY":
+        return {
+            "ok": False,
+            "status": 200,
+            "errorCode": err_code,
+            "actionsCompleted": actions,
+            "mensaje": "El evento todavía no aparece en tu build de Medal. Activa Early Access y reinicia Medal desde la bandeja de Windows.",
+            "raw": body,
+        }
+    if err_code:
+        return {
+            "ok": False,
+            "status": 200,
+            "errorCode": err_code,
+            "actionsCompleted": actions,
+            "mensaje": f"Medal devolvió errorCode={err_code}.",
+            "raw": body,
+        }
+    if success and not actions:
+        return {
+            "ok": False,
+            "status": 200,
+            "errorCode": "EVENT_DISABLED_IN_MEDAL",
+            "actionsCompleted": [],
+            "mensaje": "Medal aceptó el evento pero actionsCompleted vino vacío: activa el juego y evento en Medal -> Ajustes -> Recorte automático.",
+            "raw": body,
+        }
+    if success:
+        return {
+            "ok": True,
+            "status": 200,
+            "errorCode": None,
+            "actionsCompleted": actions,
+            "mensaje": f"Clip/acción programada en Medal: {', '.join(str(a) for a in actions)}.",
+            "raw": body,
+        }
+    return {
+        "ok": False,
+        "status": 200,
+        "errorCode": "UNKNOWN",
+        "actionsCompleted": actions,
+        "mensaje": "Medal respondió 200 sin confirmar success=true.",
+        "raw": body,
+    }
+
+
+def invocar_evento_medal(
+    cfg: dict[str, Any],
+    event_id: str | None = None,
+    event_name: str | None = None,
+    duration: int | None = None,
+    capture_delay_ms: int | None = None,
+    trigger_actions: list[str] | None = None,
+    public_key: str | None = None,
+    endpoint: str | None = None,
+    timeout: float = 8.0,
+) -> dict[str, Any]:
+    """Dispara un evento en el Medal Desktop local (`POST http://localhost:12665/api/v1/event/invoke`).
+
+    Sigue exactamente la especificación oficial de Medal Auto-Clipping:
+    - Siempre envía `duration` entero positivo cuando incluye `clipOptions`.
+    - Envía header `publicKey` tomado de `MEDAL_PUBLIC_KEY`.
+    - Revisa `errorCode` y `actionsCompleted` incluso cuando el HTTP status es 200.
+    """
+    medal_cfg = cfg.get("medal") or {}
+    key = (public_key if public_key is not None else obtener_public_key_medal(cfg)).strip()
+    if not key:
+        return {
+            "ok": False,
+            "status": 0,
+            "errorCode": "MISSING_PUBLIC_KEY",
+            "actionsCompleted": [],
+            "mensaje": "Falta MEDAL_PUBLIC_KEY. Cópiala en Medal Developer Portal -> Auto Clipping -> Generate API key.",
+        }
+
+    eid = str(event_id if event_id is not None else (medal_cfg.get("default_event_id") or "1")).strip() or "1"
+    ename = str(event_name if event_name is not None else (medal_cfg.get("default_event_name") or "")).strip()
+    actions = list(trigger_actions or ["SaveClip"])
+    dur = max(5, min(120, int(duration if duration is not None else (medal_cfg.get("default_duration") or 30))))
+    delay = max(0, min(60_000, int(capture_delay_ms if capture_delay_ms is not None else (medal_cfg.get("default_delay_ms") or 0))))
+    url = str(endpoint or medal_cfg.get("local_api_url") or MEDAL_LOCAL_API_URL).strip()
+
+    payload: dict[str, Any] = {
+        "eventId": eid,
+        "triggerActions": actions,
+        "clipOptions": {
+            "duration": dur,
+            "captureDelayMs": delay,
+        },
+    }
+    if ename:
+        payload["eventName"] = ename[:40]
+
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Accept": "application/json",
+        "publicKey": key,
+    }
+
+    try:
+        if requests:
+            resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+            status = resp.status_code
+            try:
+                body = resp.json() if resp.content else {}
+            except Exception:
+                body = {"rawText": resp.text[:300]}
+        else:
+            raw_bytes = json.dumps(payload).encode("utf-8")
+            req = UrlRequest(url, data=raw_bytes, headers=headers, method="POST")
+            try:
+                with urlopen(req, timeout=timeout) as r:
+                    status = getattr(r, "status", 200)
+                    txt = r.read().decode("utf-8", errors="ignore")
+                    body = json.loads(txt) if txt.strip() else {}
+            except HTTPError as he:
+                status = he.code
+                txt = he.read().decode("utf-8", errors="ignore")
+                try:
+                    body = json.loads(txt) if txt.strip() else {}
+                except Exception:
+                    body = {"rawText": txt[:300]}
+        if not isinstance(body, dict):
+            body = {"raw": body}
+        return _interpretar_respuesta_medal_local(status, body)
+    except (ConnectionRefusedError, URLError, OSError) as e:
+        return {
+            "ok": False,
+            "status": 0,
+            "errorCode": "MEDAL_NOT_RUNNING",
+            "actionsCompleted": [],
+            "mensaje": f"No se pudo conectar a Medal en {url} (¿está abierto Medal en este PC?). Detalle: {e}",
+        }
+    except Exception as e:
+        return {
+            "ok": False,
+            "status": 0,
+            "errorCode": "REQUEST_ERROR",
+            "actionsCompleted": [],
+            "mensaje": f"Error invocando Medal local API: {e}",
+        }
 
 
 def normalizar_clip_medal(item: dict[str, Any], juego_default: str = "VALORANT") -> dict[str, Any]:

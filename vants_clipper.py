@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """
-VANTS Clipper — Agente Windows estilo Medal para capturar clips con Instant Replay (F8),
-vigilar Razer Cortex / Medal.tv / OBS, convertirlos a 9:16 con música de fondo y créditos
-automáticos de SoundCloud, optimizar título/tags con vidIQ MCP y subirlos automáticamente
-a YouTube Shorts, VANTS GAMES (https://vants.cc) y Discord.
+VANTS Clipper — Agente Windows estilo Medal para capturar clips con Instant Replay (F8)
+o Medal Auto-Clipping API (localhost:12665), editarlos estilo montaje VALORANT sincronizado
+al beat (RGB split, flash, zoom punch, intro kinetic y outro VANTS) con música SoundCloud,
+optimizar título/tags con vidIQ MCP y subirlos a YouTube Shorts, VANTS GAMES y Discord.
 
 Uso:
   python vants_clipper.py --chequeo
-  python vants_clipper.py
   python vants_clipper.py --instant-replay --hotkey F8
-  python vants_clipper.py --launch-valorant --instant-replay
+  python vants_clipper.py --medal-event 1 --event-name "Ace VALORANT" --duration 30 --delay-ms 5000
+  python vants_clipper.py --edit-valorant "clip.mp4" --music "musica_clips\\beat.mp3" --formato 16:9
+  python vants_clipper.py --montaje-valorant "C:\\Users\\...\\Videos\\Medal\\Clips" --music "musica_clips\\beat.mp3"
   python vants_clipper.py --sync-medal
   python vants_clipper.py --soundcloud-info "https://soundcloud.com/artista/pista"
-  python vants_clipper.py --test-convert "C:\\ruta\\al\\clip.mp4" --music "musica_clips\\beat.mp3"
 """
 
 from __future__ import annotations
@@ -39,8 +39,9 @@ except ImportError:
 import instant_replay
 import medal_client
 import soundcloud_client
+import valorant_editor
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 GITHUB_RELEASES_API = "https://api.github.com/repos/VANTSGAMES/VANTS-Clipper/releases/latest"
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -48,6 +49,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ESTADO_PATH = BASE_DIR / "estado.json"
 VERTICAL_DIR = BASE_DIR / "clips_verticales"
 REPLAY_DIR = BASE_DIR / "clips_instant_replay"
+EDITS_DIR = BASE_DIR / "clips_editados"
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".ts", ".m4v", ".webm"}
 VIDIQ_MCP_URL = "https://mcp.vidiq.com/mcp"
@@ -368,9 +370,7 @@ def convertir_vertical_9_16(
             cmd.extend(["-stream_loop", "-1", "-i", str(musica_path)])
         cmd.extend(["-t", dur, "-filter_complex", filtro])
         if con_bgm:
-            cmd.extend(["-map", "[vout]", "-map", "[aout]"])
-            if not clip_audio:
-                cmd.append("-shortest")
+            cmd.extend(["-map", "[vout]", "-map", "[aout]", "-shortest"])
         cmd.extend([
             "-c:v", "libx264",
             "-preset", "veryfast",
@@ -730,16 +730,35 @@ def procesar_clip(origen: Path, cfg: dict[str, Any], estado: dict[str, Any]) -> 
         print(f"[SoundCloud] Créditos oEmbed listos: {pista.credit_text}")
 
     dur_max = min(59, int(cfg.get("duracion_max") or 59))
-    salida = VERTICAL_DIR / f"{origen.stem}_9x16.mp4"
-    convertir_vertical_9_16(
-        origen,
-        salida,
-        duracion_max=dur_max,
-        musica_path=pista.path,
-        volumen_musica=float(sc_cfg.get("volumen_musica") or 0.22),
-        ducking=bool(sc_cfg.get("ducking", True)),
-    )
-    print(f"[FFmpeg] Convertido a 9:16 -> {salida.name}")
+    edit_cfg = cfg.get("editor_valorant") or {}
+    if edit_cfg.get("activo", False):
+        fmt = str(edit_cfg.get("formato") or "9:16")
+        suf = "edit_16x9" if fmt == "16:9" else "edit_9x16"
+        salida = EDITS_DIR / f"{origen.stem}_{suf}.mp4"
+        res_edit = valorant_editor.editar_clip_valorant(
+            origen,
+            salida,
+            musica_path=pista.path,
+            formato=fmt,
+            titulo=str(edit_cfg.get("intro_texto") or titulo_limpio),
+            duracion_max=dur_max,
+            cfg_edit=edit_cfg,
+        )
+        print(
+            f"[Editor VALORANT] Editado ({res_edit['resolucion']}@{res_edit['fps']}fps · "
+            f"{res_edit['beats_detectados']} beats FX) -> {salida.name}"
+        )
+    else:
+        salida = VERTICAL_DIR / f"{origen.stem}_9x16.mp4"
+        convertir_vertical_9_16(
+            origen,
+            salida,
+            duracion_max=dur_max,
+            musica_path=pista.path,
+            volumen_musica=float(sc_cfg.get("volumen_musica") or 0.22),
+            ducking=bool(sc_cfg.get("ducking", True)),
+        )
+        print(f"[FFmpeg] Convertido a 9:16 -> {salida.name}")
 
     permitido, motivo_cuota, cuota_info = consumir_short_vants(cfg)
     seo = optimizar_con_vidiq(titulo_limpio, juego, cfg)
@@ -758,7 +777,7 @@ def procesar_clip(origen: Path, cfg: dict[str, Any], estado: dict[str, Any]) -> 
                 notificar_vantsbot(yt_url, seo["title"], juego, seo["source"], cfg)
     else:
         print(f"[Cuota VANTS] Subida automática omitida ({motivo_cuota}).")
-        print(f"[Cuota VANTS] Tu clip 9:16 quedó guardado gratis en: {salida}")
+        print(f"[Cuota VANTS] Tu clip editado quedó guardado gratis en: {salida}")
         print("[Cuota VANTS] Activa o mejora tu plan en https://vants.cc/membresias")
 
     estado["procesados"][fid] = {
@@ -770,6 +789,7 @@ def procesar_clip(origen: Path, cfg: dict[str, Any], estado: dict[str, Any]) -> 
         "cuota_estado": motivo_cuota,
         "musica": str(pista.path) if pista.path else None,
         "soundcloud_credito": pista.credit_text or None,
+        "estilo_valorant": bool(edit_cfg.get("activo", False)),
         "fecha": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     guardar_estado(estado)
@@ -798,9 +818,22 @@ def ejecutar_chequeo(cfg: dict[str, Any]) -> int:
         print(f"Carpeta clips:   NO ENCONTRADA (configurado: {cfg.get('cortex_clip_dir')})")
 
     carpetas_medal = medal_client.detectar_carpetas_medal(cfg)
+    medal_local = medal_client.verificar_medal_local()
+    medal_pub = bool(medal_client.obtener_public_key_medal(cfg))
     medal_key = bool(medal_client.obtener_api_key_medal(cfg))
     print(f"Medal.tv local:  {', '.join(str(p) for p in carpetas_medal) if carpetas_medal else 'No detectada (opcional)'}")
+    print(
+        f"Medal AutoClip:  {'ACTIVO en localhost:12665' if medal_local['activo'] else 'No detectado en localhost:12665'} · "
+        f"MEDAL_PUBLIC_KEY {'OK' if medal_pub else 'opcional (--medal-event)'}"
+    )
     print(f"Medal Dev API:   {'OK (MEDAL_API_KEY activa)' if medal_key else 'Opcional (define MEDAL_API_KEY + medal.user_id)'}")
+
+    edit_cfg = cfg.get("editor_valorant") or {}
+    fuente_ed = valorant_editor.buscar_fuente_bold(str(edit_cfg.get("fuente") or ""))
+    print(
+        f"Editor VALORANT: {'ACTIVO automático' if edit_cfg.get('activo') else 'Listo (--edit-valorant / --montaje-valorant)'} · "
+        f"Formato {edit_cfg.get('formato', '16:9')} · Fuente {Path(fuente_ed).name if fuente_ed else 'default'}"
+    )
 
     sc_cfg = cfg.get("soundcloud") or {}
     pistas = soundcloud_client.listar_pistas_locales(cfg, BASE_DIR)
@@ -833,9 +866,11 @@ def vigilar_cortex(
     activar_replay: bool = False,
     hotkey_override: str = "",
     sincronizar_medal: bool = False,
+    medal_hotkey: str = "",
 ) -> None:
     estado = cargar_estado()
     recorder: instant_replay.InstantReplayRecorder | None = None
+    medal_hk_listener: instant_replay.WindowsHotkeyListener | None = None
 
     ir_cfg = dict(cfg.get("instant_replay") or {})
     if hotkey_override:
@@ -847,6 +882,19 @@ def vigilar_cortex(
         recorder.iniciar(registrar_hotkey=True)
 
     medal_cfg = cfg.get("medal") or {}
+    hk_medal = str(medal_hotkey or medal_cfg.get("auto_clip_hotkey") or "").strip()
+    if hk_medal and os.name == "nt":
+        def _disparar_medal() -> None:
+            res = medal_client.invocar_evento_medal(cfg)
+            estado_txt = "OK" if res.get("ok") else res.get("errorCode")
+            print(f"[Medal AutoClip {hk_medal}] {estado_txt}: {res.get('mensaje')}")
+
+        medal_hk_listener = instant_replay.WindowsHotkeyListener(hk_medal, _disparar_medal)
+        if medal_hk_listener.iniciar():
+            print(f"[Medal AutoClip] Hotkey [{medal_hk_listener.etiqueta}] activa -> POST localhost:12665/api/v1/event/invoke")
+        else:
+            print(f"[Medal AutoClip] Aviso: {medal_hk_listener.error}")
+
     medal_sync_on = bool(sincronizar_medal or medal_cfg.get("sync_api_activo", False))
     medal_intervalo = max(30, int(medal_cfg.get("intervalo_sync_seg") or 180))
     ultimo_sync_medal = 0.0
@@ -888,26 +936,41 @@ def vigilar_cortex(
     except KeyboardInterrupt:
         print("\n[VANTS Clipper] Detenido por el usuario.")
     finally:
+        if medal_hk_listener:
+            medal_hk_listener.detener()
         if recorder:
             recorder.detener()
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="VANTS Clipper · Instant Replay (F8) + Medal.tv + SoundCloud + Razer Cortex + YouTube Shorts"
+        description="VANTS Clipper · Instant Replay (F8) + Medal Auto-Clipping + Editor VALORANT Beat-Sync + SoundCloud"
     )
-    parser.add_argument("--chequeo", action="store_true", help="Verifica ffmpeg, GPU, Instant Replay, Medal, SoundCloud, VALORANT y cuota VANTS")
+    parser.add_argument("--chequeo", action="store_true", help="Verifica ffmpeg, GPU, Instant Replay, Medal local/API, Editor VALORANT y SoundCloud")
     parser.add_argument("--check-update", action="store_true", help="Comprueba e instala si hay nueva versión en GitHub Releases")
     parser.add_argument("--no-auto-update", action="store_true", help="Desactiva la comprobación automática de actualizaciones al iniciar")
     parser.add_argument("--launch-valorant", action="store_true", help="Lanza VALORANT (--launch-product=valorant --launch-patchline=live) y vigila clips")
     parser.add_argument("--instant-replay", action="store_true", help="Activa el buffer circular GPU estilo Medal con hotkey global (por defecto F8)")
     parser.add_argument("--hotkey", type=str, default="", help="Tecla para guardar Instant Replay (ej. F8, F9, Alt+F8)")
     parser.add_argument("--listar-audio", action="store_true", help="Lista dispositivos de audio DirectShow disponibles en Windows para Instant Replay")
+    parser.add_argument("--medal-event", type=str, default="", help="Dispara un evento en Medal Desktop local (localhost:12665/api/v1/event/invoke) usando MEDAL_PUBLIC_KEY")
+    parser.add_argument("--event-name", type=str, default="", help="Título del clip para --medal-event (máx 40 caracteres)")
+    parser.add_argument("--duration", type=int, default=0, help="Duración en segundos (5-120) para --medal-event o montaje VALORANT")
+    parser.add_argument("--delay-ms", type=int, default=0, help="captureDelayMs en milisegundos para --medal-event (ej. 5000 = 5s después del evento)")
+    parser.add_argument("--screenshot", action="store_true", help="Con --medal-event, solicita SaveScreenshot en lugar de SaveClip")
+    parser.add_argument("--medal-hotkey", type=str, default="", help="Tecla global Windows para disparar Medal Auto-Clipping local (ej. F8)")
     parser.add_argument("--sync-medal", action="store_true", help="Sincroniza ahora los últimos clips públicos desde Medal Developer API (MEDAL_API_KEY)")
+    parser.add_argument("--edit-valorant", type=str, default="", help="Edita 1 clip al estilo VALORANT montage (RGB split, flash, zoom punch, intro kinetic, outro)")
+    parser.add_argument("--montaje-valorant", nargs="+", default=[], help="Crea un montaje multi-clip sincronizado al beat desde uno o varios archivos/carpetas (ej. carpeta de Medal)")
+    parser.add_argument("--formato", type=str, choices=["16:9", "9:16"], default="", help="Formato de salida para --edit-valorant / --montaje-valorant (16:9 o 9:16)")
+    parser.add_argument("--intro-texto", type=str, default="", help="Texto kinetic palabra por palabra para la intro del edit VALORANT")
+    parser.add_argument("--autor", type=str, default="", help="Handle del creador para watermark y outro (ej. @FEISS)")
+    parser.add_argument("--bpm", type=float, default=0.0, help="BPM manual opcional para sincronizar beats (0 = detección automática)")
+    parser.add_argument("--salida", type=str, default="", help="Ruta de archivo MP4 de salida opcional para --edit-valorant / --montaje-valorant")
     parser.add_argument("--soundcloud-info", type=str, default="", help="Consulta metadatos y crédito DMCA-safe vía SoundCloud oEmbed (sin API key)")
     parser.add_argument("--soundcloud-search", type=str, default="", help="Busca pistas descargables en SoundCloud API (requiere SOUNDCLOUD_CLIENT_ID/SECRET)")
     parser.add_argument("--test-convert", type=str, default="", help="Convierte un vídeo de prueba a 9:16 sin subirlo")
-    parser.add_argument("--music", type=str, default="", help="Pista de audio local opcional para probar mezcla + ducking junto a --test-convert")
+    parser.add_argument("--music", type=str, default="", help="Pista de audio local opcional para --test-convert, --edit-valorant o --montaje-valorant")
     args = parser.parse_args()
 
     cfg = cargar_config()
@@ -925,6 +988,18 @@ def main() -> int:
             for d in devs:
                 print(f"  - {d}")
         return 0
+
+    if args.medal_event:
+        res = medal_client.invocar_evento_medal(
+            cfg,
+            event_id=args.medal_event,
+            event_name=args.event_name or None,
+            duration=args.duration or None,
+            capture_delay_ms=args.delay_ms if args.delay_ms else None,
+            trigger_actions=["SaveScreenshot"] if args.screenshot else ["SaveClip"],
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
 
     if args.soundcloud_info:
         meta = soundcloud_client.obtener_oembed_soundcloud(args.soundcloud_info)
@@ -957,6 +1032,71 @@ def main() -> int:
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res.get("ok") else 1
+
+    if args.edit_valorant:
+        src = Path(args.edit_valorant).expanduser().resolve()
+        if not src.is_file():
+            print(f"No existe el clip: {src}")
+            return 1
+        edit_cfg = dict(cfg.get("editor_valorant") or {})
+        if args.formato:
+            edit_cfg["formato"] = args.formato
+        if args.autor:
+            edit_cfg["autor"] = args.autor
+            edit_cfg["watermark"] = args.autor.lstrip("@")
+        if args.bpm > 0:
+            edit_cfg["bpm"] = args.bpm
+        music_arg = Path(args.music).expanduser().resolve() if args.music else None
+        if music_arg and not music_arg.is_file():
+            print(f"No existe la pista de audio: {music_arg}")
+            return 1
+        if not music_arg:
+            pista = soundcloud_client.seleccionar_musica_fondo(cfg, BASE_DIR)
+            music_arg = pista.path
+        fmt = str(edit_cfg.get("formato") or "16:9")
+        dst = Path(args.salida).expanduser().resolve() if args.salida else (EDITS_DIR / f"{src.stem}_valorant_{fmt.replace(':', 'x')}.mp4")
+        res = valorant_editor.editar_clip_valorant(
+            src,
+            dst,
+            musica_path=music_arg,
+            formato=fmt,
+            titulo=args.intro_texto or str(edit_cfg.get("intro_texto") or src.stem),
+            duracion_max=args.duration or int(cfg.get("duracion_max") or 35),
+            cfg_edit=edit_cfg,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.montaje_valorant:
+        edit_cfg = dict(cfg.get("editor_valorant") or {})
+        if args.formato:
+            edit_cfg["formato"] = args.formato
+        if args.autor:
+            edit_cfg["autor"] = args.autor
+            edit_cfg["watermark"] = args.autor.lstrip("@")
+        if args.bpm > 0:
+            edit_cfg["bpm"] = args.bpm
+        music_arg = Path(args.music).expanduser().resolve() if args.music else None
+        if music_arg and not music_arg.is_file():
+            print(f"No existe la pista de audio: {music_arg}")
+            return 1
+        if not music_arg:
+            pista = soundcloud_client.seleccionar_musica_fondo(cfg, BASE_DIR)
+            music_arg = pista.path
+        fmt = str(edit_cfg.get("formato") or "16:9")
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        dst = Path(args.salida).expanduser().resolve() if args.salida else (EDITS_DIR / f"VANTS_Montaje_{ts}_{fmt.replace(':', 'x')}.mp4")
+        res = valorant_editor.crear_montaje_valorant(
+            [Path(x) for x in args.montaje_valorant],
+            dst,
+            musica_path=music_arg,
+            formato=fmt,
+            titulo=args.intro_texto or str(edit_cfg.get("intro_texto") or "VANTS CLUTCH MODE ON"),
+            duracion_objetivo=float(args.duration or edit_cfg.get("duracion_montaje_seg") or 24.0),
+            cfg_edit=edit_cfg,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
 
     if args.chequeo:
         return ejecutar_chequeo(cfg)
@@ -997,6 +1137,7 @@ def main() -> int:
         activar_replay=args.instant_replay,
         hotkey_override=args.hotkey,
         sincronizar_medal=False,
+        medal_hotkey=args.medal_hotkey,
     )
     return 0
 

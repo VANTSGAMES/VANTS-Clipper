@@ -38,7 +38,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
-          python -m py_compile vants_clipper.py instant_replay.py medal_client.py soundcloud_client.py
+          python -m py_compile vants_clipper.py instant_replay.py medal_client.py soundcloud_client.py valorant_editor.py
           python -m unittest test_vants_clipper.py -v
 
       - name: Compilar VANTS-Clipper.exe con PyInstaller
