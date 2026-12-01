@@ -31,6 +31,8 @@ from typing import Any, Callable
 VERSION_PUENTE = 1
 LATIDO_SEG = 5.0
 ORDEN_CADUCA_SEG = 60.0
+# Las órdenes se revisan cada 100 ms: "saca clip" por voz desde VANTS PC se cumple en < 1 s.
+SONDEO_ORDENES_SEG = 0.1
 MAX_EVENTOS = 200
 ORDENES_VALIDAS = {"guardar_replay", "detener"}
 
@@ -185,7 +187,7 @@ class PuenteVants:
                 if self.reloj() - ultimo >= LATIDO_SEG:
                     ultimo = self.reloj()
                     self.publicar()
-                self._parar.wait(0.5)
+                self._parar.wait(SONDEO_ORDENES_SEG)
 
         self._hilo = threading.Thread(target=_bucle, name="vants-puente", daemon=True)
         self._hilo.start()
