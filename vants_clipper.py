@@ -47,19 +47,49 @@ APP_VERSION = "1.3.2"
 GITHUB_RELEASES_API = "https://api.github.com/repos/feispla/Vants-Releases/releases"
 
 def _dir_base() -> Path:
-    """Carpeta de datos del Clipper.
+    """Carpeta de datos del Clipper (config.json, estado.json y clips).
 
-    Con PyInstaller --onefile, __file__ apunta a la carpeta temporal _MEIxxxx que se
-    borra al cerrar: config.json, estado.json y los clips se perderían y VANTS PC no
-    los encontraría. Instalado, la carpeta correcta es la del .exe
-    (%LOCALAPPDATA%\\VANTSGAMES\\VANTS-Clipper), que el instalador crea con permisos del usuario.
+    - Desarrollo: la carpeta del código.
+    - Compilado (PyInstaller --onefile): %LOCALAPPDATA%\\VANTSGAMES\\VANTS-Clipper, se instale
+      suelto o venga incluido dentro de VANTS PC. Nunca la carpeta temporal _MEIxxxx (se borra
+      al cerrar) ni la del ejecutable dentro de VANTS PC (se reemplaza en cada actualización).
+    - VANTS_CLIPPER_DATA_DIR la fuerza (pruebas o instalaciones portables).
     """
+    forzada = os.environ.get("VANTS_CLIPPER_DATA_DIR")
+    if forzada:
+        return Path(forzada)
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
+        local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(local) / "VANTSGAMES" / "VANTS-Clipper"
     return Path(__file__).resolve().parent
 
 
+def integrado_en_vants_pc(ejecutable: str | None = None) -> bool:
+    """True si este .exe es el Clipper incluido dentro de VANTS PC (resources\\clipper\\)."""
+    if os.environ.get("VANTS_CLIPPER_INTEGRADO") == "1":
+        return True
+    if not getattr(sys, "frozen", False) and ejecutable is None:
+        return False
+    partes = [p.lower() for p in Path(ejecutable or sys.executable).resolve().parts]
+    return len(partes) >= 3 and partes[-3:-1] == ["resources", "clipper"]
+
+
+def _asegurar_config_inicial(base: Path) -> None:
+    """Primera ejecución integrada en VANTS PC: copia el config.json por defecto embebido en el .exe."""
+    destino = base / "config.json"
+    if destino.exists() or not getattr(sys, "frozen", False):
+        return
+    origen = Path(getattr(sys, "_MEIPASS", "")) / "config.json"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        if origen.is_file():
+            shutil.copyfile(origen, destino)
+    except OSError as e:
+        print(f"[VANTS Clipper] No se pudo crear config.json inicial: {e}")
+
+
 BASE_DIR = _dir_base()
+_asegurar_config_inicial(BASE_DIR)
 CONFIG_PATH = BASE_DIR / "config.json"
 ESTADO_PATH = BASE_DIR / "estado.json"
 VERTICAL_DIR = BASE_DIR / "clips_verticales"
@@ -1146,7 +1176,8 @@ def main() -> int:
     if args.chequeo:
         return ejecutar_chequeo(cfg)
 
-    if not args.no_auto_update:
+    # Integrado en VANTS PC: lo actualiza el Launcher (un único instalador para los dos).
+    if not args.no_auto_update and not integrado_en_vants_pc():
         upd = comprobar_actualizacion(cfg, auto_instalar=True)
         if upd.get("instalada"):
             print("[Update] Cerrando para aplicar la nueva versión...")

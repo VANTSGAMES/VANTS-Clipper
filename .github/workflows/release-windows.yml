@@ -43,7 +43,7 @@ jobs:
 
       - name: Compilar VANTS-Clipper.exe con PyInstaller
         run: |
-          pyinstaller --onefile --name VANTS-Clipper --console vants_clipper.py
+          pyinstaller --onefile --name VANTS-Clipper --console --add-data "config.json;." vants_clipper.py
 
       - name: Verificar VANTS-Clipper.exe compilado antes de empaquetar
         shell: pwsh
@@ -76,8 +76,11 @@ jobs:
           $exe = "release/VANTS-Clipper-Setup-$v.exe"
           if (!(Test-Path $exe)) { throw "No se generó $exe" }
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToUpper()
-          "$hash  VANTS-Clipper-Setup-$v.exe" | Out-File -Encoding utf8 "release/SHA256SUMS.txt"
-          "$hash  VANTS-Clipper-Setup-$v.exe" | Out-File -Encoding utf8 "release/CLIPPER-SHA256SUMS.txt"
+          # Ejecutable suelto: VANTS PC lo integra dentro de su instalador (Clipper incluido).
+          Copy-Item "dist\VANTS-Clipper.exe" "release\VANTS-Clipper.exe" -Force
+          $hashExe = (Get-FileHash "release\VANTS-Clipper.exe" -Algorithm SHA256).Hash.ToUpper()
+          @("$hash  VANTS-Clipper-Setup-$v.exe", "$hashExe  VANTS-Clipper.exe") | Out-File -Encoding utf8 "release/SHA256SUMS.txt"
+          @("$hash  VANTS-Clipper-Setup-$v.exe", "$hashExe  VANTS-Clipper.exe") | Out-File -Encoding utf8 "release/CLIPPER-SHA256SUMS.txt"
 
           $outDir = "release/winget"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
@@ -141,6 +144,7 @@ jobs:
           generate_release_notes: true
           files: |
             release/VANTS-Clipper-Setup-*.exe
+            release/VANTS-Clipper.exe
             release/SHA256SUMS.txt
             release/winget/*.yaml
 
@@ -174,6 +178,7 @@ jobs:
           body: "Instalador oficial público de VANTS Clipper ${{ steps.ver.outputs.tag }} para Windows (repo unificado VANTS Launcher + Clipper)."
           files: |
             release/VANTS-Clipper-Setup-*.exe
+            release/VANTS-Clipper.exe
             release/CLIPPER-SHA256SUMS.txt
             release/winget/*.yaml
 

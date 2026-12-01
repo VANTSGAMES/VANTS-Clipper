@@ -102,12 +102,34 @@ class TestPuenteVants(unittest.TestCase):
 
 
 class TestDirBaseInstalado(unittest.TestCase):
-    def test_exe_usa_su_carpeta_y_no_la_temporal(self):
-        with patch.object(sys, "frozen", True, create=True), patch.object(sys, "executable", "/opt/VANTSGAMES/VANTS-Clipper/VANTS-Clipper.exe"):
-            self.assertEqual(vc._dir_base().as_posix(), "/opt/VANTSGAMES/VANTS-Clipper")
+    def test_exe_usa_localappdata_y_no_la_carpeta_temporal(self):
+        with patch.object(sys, "frozen", True, create=True), \
+             patch.object(sys, "executable", "/opt/VANTS/resources/clipper/VANTS-Clipper.exe"), \
+             patch.dict("os.environ", {"LOCALAPPDATA": "/home/x/AppData/Local", "VANTS_CLIPPER_DATA_DIR": ""}):
+            self.assertEqual(vc._dir_base().as_posix(), "/home/x/AppData/Local/VANTSGAMES/VANTS-Clipper")
 
     def test_en_desarrollo_usa_la_carpeta_del_codigo(self):
-        self.assertEqual(vc._dir_base(), Path(vc.__file__).resolve().parent)
+        with patch.dict("os.environ", {"VANTS_CLIPPER_DATA_DIR": ""}):
+            self.assertEqual(vc._dir_base(), Path(vc.__file__).resolve().parent)
+
+    def test_carpeta_forzada(self):
+        with patch.dict("os.environ", {"VANTS_CLIPPER_DATA_DIR": "/tmp/clipper-datos"}):
+            self.assertEqual(vc._dir_base().as_posix(), "/tmp/clipper-datos")
+
+    def test_detecta_si_viene_incluido_en_vants_pc(self):
+        self.assertTrue(vc.integrado_en_vants_pc("/Users/x/AppData/Local/Programs/vants/resources/clipper/VANTS-Clipper.exe"))
+        self.assertFalse(vc.integrado_en_vants_pc("/Users/x/AppData/Local/VANTSGAMES/VANTS-Clipper/VANTS-Clipper.exe"))
+
+    def test_primera_ejecucion_copia_config_embebido(self):
+        with tempfile.TemporaryDirectory() as t:
+            meipass = Path(t) / "_MEI"; meipass.mkdir()
+            (meipass / "config.json").write_text('{"hola": 1}', encoding="utf-8")
+            datos = Path(t) / "datos"
+            with patch.object(sys, "frozen", True, create=True), patch.object(sys, "_MEIPASS", str(meipass), create=True):
+                vc._asegurar_config_inicial(datos)
+                (datos / "config.json").write_text('{"propio": 2}', encoding="utf-8")
+                vc._asegurar_config_inicial(datos)  # no pisa la configuración del usuario
+            self.assertEqual(json.loads((datos / "config.json").read_text(encoding="utf-8")), {"propio": 2})
 
 
 if __name__ == "__main__":
