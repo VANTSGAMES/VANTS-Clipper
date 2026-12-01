@@ -18,6 +18,7 @@ Uso:
 from __future__ import annotations
 
 import argparse
+import threading
 import glob
 import hashlib
 import json
@@ -40,11 +41,25 @@ import instant_replay
 import medal_client
 import soundcloud_client
 import valorant_editor
+import puente_vants
 
 APP_VERSION = "1.3.2"
 GITHUB_RELEASES_API = "https://api.github.com/repos/feispla/Vants-Releases/releases"
 
-BASE_DIR = Path(__file__).resolve().parent
+def _dir_base() -> Path:
+    """Carpeta de datos del Clipper.
+
+    Con PyInstaller --onefile, __file__ apunta a la carpeta temporal _MEIxxxx que se
+    borra al cerrar: config.json, estado.json y los clips se perderían y VANTS PC no
+    los encontraría. Instalado, la carpeta correcta es la del .exe
+    (%LOCALAPPDATA%\\VANTSGAMES\\VANTS-Clipper), que el instalador crea con permisos del usuario.
+    """
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+BASE_DIR = _dir_base()
 CONFIG_PATH = BASE_DIR / "config.json"
 ESTADO_PATH = BASE_DIR / "estado.json"
 VERTICAL_DIR = BASE_DIR / "clips_verticales"
@@ -885,11 +900,28 @@ def vigilar_cortex(
     ir_cfg = dict(cfg.get("instant_replay") or {})
     if hotkey_override:
         ir_cfg["hotkey"] = hotkey_override
+    # Puente con VANTS PC: estado, clips guardados y órdenes (guardar replay / detener).
+    puente = puente_vants.PuenteVants(
+        APP_VERSION, {"replay": REPLAY_DIR, "verticales": VERTICAL_DIR, "editados": EDITS_DIR}
+    ).iniciar()
     if activar_replay or ir_cfg.get("activo", False):
         cfg_con_replay = {**cfg, "instant_replay": ir_cfg}
         REPLAY_DIR.mkdir(parents=True, exist_ok=True)
-        recorder = instant_replay.InstantReplayRecorder(cfg_con_replay, REPLAY_DIR)
-        recorder.iniciar(registrar_hotkey=True)
+        recorder = instant_replay.InstantReplayRecorder(cfg_con_replay, REPLAY_DIR, on_clip_saved=puente.clip_guardado)
+        if recorder.iniciar(registrar_hotkey=True):
+            puente.replay_iniciado(recorder.hotkey, recorder.duracion_seg)
+
+            def _guardar_desde_pc() -> None:
+                clip = recorder.guardar_clip()
+                if not clip:
+                    raise RuntimeError("enfriamiento_o_buffer_vacio")
+                print(f"[Instant Replay] Clip guardado desde VANTS PC -> {clip.name}")
+                puente.clip_guardado(clip)
+
+            puente.al_ordenar("guardar_replay", _guardar_desde_pc)
+
+    detener_por_pc = threading.Event()
+    puente.al_ordenar("detener", detener_por_pc.set)
 
     medal_cfg = cfg.get("medal") or {}
     hk_medal = str(medal_hotkey or medal_cfg.get("auto_clip_hotkey") or "").strip()
@@ -918,7 +950,7 @@ def vigilar_cortex(
 
     print(f"[VANTS Clipper v{APP_VERSION}] Agente activo. Presiona Ctrl+C para detener.")
     try:
-        while True:
+        while not detener_por_pc.is_set():
             carpetas = detectar_carpetas_cortex(cfg)
             for carpeta in carpetas:
                 for p in sorted(carpeta.rglob("*"), key=lambda x: x.stat().st_mtime if x.exists() else 0):
@@ -942,10 +974,13 @@ def vigilar_cortex(
                 except Exception as e:
                     print(f"[Medal API] Sincronización omitida ({e})")
 
-            time.sleep(5)
+            detener_por_pc.wait(5)
+        if detener_por_pc.is_set():
+            print("[VANTS Clipper] Detenido desde VANTS PC.")
     except KeyboardInterrupt:
         print("\n[VANTS Clipper] Detenido por el usuario.")
     finally:
+        puente.detener()
         if medal_hk_listener:
             medal_hk_listener.detener()
         if recorder:
