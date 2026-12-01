@@ -43,7 +43,7 @@ import soundcloud_client
 import valorant_editor
 import puente_vants
 
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.3.3"
 GITHUB_RELEASES_API = "https://api.github.com/repos/feispla/Vants-Releases/releases"
 
 def _dir_base() -> Path:
