@@ -37,13 +37,27 @@ try:
 except ImportError:
     requests = None
 
+# Windows: ningún proceso hijo (FFmpeg, sondeos, PowerShell) abre una ventana de consola.
+# Así VANTS PC puede tener el Clipper funcionando en segundo plano sin ventanas negras que asusten
+# al jugador. Solo afecta a programas de consola; los de ventana (Riot Client, instaladores) no cambian.
+if os.name == "nt":
+    _PopenOriginal = subprocess.Popen
+
+    class _PopenSinVentana(_PopenOriginal):  # type: ignore[misc, valid-type]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            if not kwargs.get("creationflags"):
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            super().__init__(*args, **kwargs)
+
+    subprocess.Popen = _PopenSinVentana  # type: ignore[misc]
+
 import instant_replay
 import medal_client
 import soundcloud_client
 import valorant_editor
 import puente_vants
 
-APP_VERSION = "1.3.4"
+APP_VERSION = "1.3.5"
 GITHUB_RELEASES_API = "https://api.github.com/repos/feispla/Vants-Releases/releases"
 
 def _dir_base() -> Path:
@@ -766,6 +780,40 @@ def detectar_juego_clip(origen: Path, cfg: dict[str, Any]) -> str:
     return str(cfg.get("juego_default") or "VALORANT")
 
 
+def marcar_clips_existentes(carpetas: list[Path], estado: dict[str, Any]) -> int:
+    """Primera vez que se vigila una carpeta: sus clips ya existentes se marcan como vistos.
+
+    Sin esto, al instalar o actualizar el Clipper se convertían a 9:16 (y se podían subir) todos
+    los clips antiguos de Medal/Cortex de golpe, uno tras otro. Solo se procesan los clips nuevos.
+    """
+    base = estado.setdefault("carpetas_base", [])
+    procesados = estado.setdefault("procesados", {})
+    marcados = 0
+    for carpeta in carpetas:
+        clave = str(carpeta.resolve()).lower()
+        if clave in base:
+            continue
+        for p in carpeta.rglob("*"):
+            try:
+                if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in VIDEO_EXTS:
+                    fid = huella_archivo(p)
+                    if fid not in procesados:
+                        procesados[fid] = {"archivo": str(p), "omitido": "anterior_a_la_vigilancia",
+                                           "fecha": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+                        marcados += 1
+            except OSError:
+                continue
+        base.append(clave)
+    if marcados or len(base) != len(set(base)):
+        guardar_estado(estado)
+    return marcados
+
+
+def _ruta_temporal(salida: Path) -> Path:
+    """Nombre oculto mientras FFmpeg escribe: VANTS PC no lista ni abre un vídeo a medias."""
+    return salida.with_name(f".tmp_{salida.name}")
+
+
 def procesar_clip(origen: Path, cfg: dict[str, Any], estado: dict[str, Any]) -> None:
     if not esperar_archivo_estable(origen):
         return
@@ -792,13 +840,14 @@ def procesar_clip(origen: Path, cfg: dict[str, Any], estado: dict[str, Any]) -> 
         salida = EDITS_DIR / f"{origen.stem}_{suf}.mp4"
         res_edit = valorant_editor.editar_clip_valorant(
             origen,
-            salida,
+            _ruta_temporal(salida),
             musica_path=pista.path,
             formato=fmt,
             titulo=str(edit_cfg.get("intro_texto") or titulo_limpio),
             duracion_max=dur_max,
             cfg_edit=edit_cfg,
         )
+        os.replace(_ruta_temporal(salida), salida)
         print(
             f"[Editor VALORANT] Editado ({res_edit['resolucion']}@{res_edit['fps']}fps · "
             f"{res_edit['beats_detectados']} beats FX) -> {salida.name}"
@@ -807,12 +856,13 @@ def procesar_clip(origen: Path, cfg: dict[str, Any], estado: dict[str, Any]) -> 
         salida = VERTICAL_DIR / f"{origen.stem}_9x16.mp4"
         convertir_vertical_9_16(
             origen,
-            salida,
+            _ruta_temporal(salida),
             duracion_max=dur_max,
             musica_path=pista.path,
             volumen_musica=float(sc_cfg.get("volumen_musica") or 0.22),
             ducking=bool(sc_cfg.get("ducking", True)),
         )
+        os.replace(_ruta_temporal(salida), salida)
         print(f"[FFmpeg] Convertido a 9:16 -> {salida.name}")
 
     permitido, motivo_cuota, cuota_info = consumir_short_vants(cfg)
@@ -972,6 +1022,9 @@ def vigilar_cortex(
     ultimo_sync_medal = 0.0
 
     carpetas = detectar_carpetas_cortex(cfg)
+    previos = marcar_clips_existentes(carpetas, estado)
+    if previos:
+        print(f"[VANTS Clipper] {previos} clips antiguos marcados como vistos: solo se procesarán los nuevos.")
     if not carpetas:
         print("[VANTS Clipper] No se encontró ninguna carpeta de clips todavía. Revisaré cada 5s...")
     else:
@@ -982,6 +1035,7 @@ def vigilar_cortex(
     try:
         while not detener_por_pc.is_set():
             carpetas = detectar_carpetas_cortex(cfg)
+            marcar_clips_existentes(carpetas, estado)
             for carpeta in carpetas:
                 for p in sorted(carpeta.rglob("*"), key=lambda x: x.stat().st_mtime if x.exists() else 0):
                     if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in VIDEO_EXTS:

@@ -643,5 +643,49 @@ class TestMedalAutoClippingLocal(unittest.TestCase):
             self.assertEqual(res_no_key["errorCode"], "MISSING_PUBLIC_KEY")
 
 
+
+class TestSinBacklogNiVentanas(unittest.TestCase):
+    """v1.3.5: los clips antiguos no se procesan de golpe y no hay vídeos a medias visibles."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self._estado = patch.object(vc, "ESTADO_PATH", self.tmp / "estado.json")
+        self._estado.start()
+        self.addCleanup(self._estado.stop)
+
+    def test_marca_existentes_una_vez_y_deja_pasar_los_nuevos(self) -> None:
+        carpeta = self.tmp / "Medal"
+        (carpeta / "sub").mkdir(parents=True)
+        viejos = [carpeta / "3Kill 20261031005004.mp4", carpeta / "sub" / "ace.mkv"]
+        for v in viejos:
+            v.write_bytes(b"x" * 10)
+        (carpeta / ".tmp_parcial.mp4").write_bytes(b"x")
+        (carpeta / "nota.txt").write_text("x")
+        estado: dict = {}
+        self.assertEqual(vc.marcar_clips_existentes([carpeta], estado), 2)
+        for v in viejos:
+            self.assertIn(vc.huella_archivo(v), estado["procesados"])
+        self.assertTrue((self.tmp / "estado.json").exists())
+        # Un clip nuevo después de la línea base no se marca: se procesará.
+        nuevo = carpeta / "nuevo.mp4"
+        nuevo.write_bytes(b"y" * 5)
+        self.assertEqual(vc.marcar_clips_existentes([carpeta], estado), 0)
+        self.assertNotIn(vc.huella_archivo(nuevo), estado["procesados"])
+        self.assertEqual(len(estado["carpetas_base"]), 1)
+
+    def test_ruta_temporal_oculta(self) -> None:
+        salida = self.tmp / "clips_verticales" / "ace_9x16.mp4"
+        tmp = vc._ruta_temporal(salida)
+        self.assertEqual(tmp.parent, salida.parent)
+        self.assertTrue(tmp.name.startswith("."))
+        self.assertEqual(tmp.suffix, ".mp4")
+
+    @unittest.skipUnless(os.name == "nt", "solo Windows")
+    def test_popen_sin_ventana_en_windows(self) -> None:
+        self.assertTrue(issubclass(subprocess.Popen, object))
+        self.assertEqual(subprocess.Popen.__name__, "_PopenSinVentana")
+
+
 if __name__ == "__main__":
     unittest.main()
