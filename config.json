@@ -12,7 +12,7 @@
   "marca_fuente": "",
   "auto_update": true,
   "carpetas_extra": [],
-  "vants_integraciones_url": "https://int.vants.cc",
+  "vants_integraciones_url": "https://vants.cc/int",
   "vidiq": {
     "activo": true,
     "env_token": "VIDIQ_MCP_TOKEN"
@@ -36,10 +36,13 @@
     "audio_dispositivo": "",
     "mic_dispositivo": "",
     "sonido_confirmacion": true,
-    "cooldown_seg": 3
+    "cooldown_seg": 10,
+    "solo_en_juego": true,
+    "auto_destacados": false,
+    "cooldown_destacado_seg": 45
   },
   "medal": {
-    "detectar_carpeta_local": true,
+    "detectar_carpeta_local": false,
     "carpeta_local": "",
     "local_api_url": "http://localhost:12665/api/v1/event/invoke",
     "env_public_key": "MEDAL_PUBLIC_KEY",

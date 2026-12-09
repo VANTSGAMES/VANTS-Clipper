@@ -57,7 +57,7 @@ import soundcloud_client
 import valorant_editor
 import puente_vants
 
-APP_VERSION = "1.3.5"
+APP_VERSION = "1.4.0"
 GITHUB_RELEASES_API = "https://api.github.com/repos/feispla/Vants-Releases/releases"
 
 def _dir_base() -> Path:
@@ -112,7 +112,7 @@ EDITS_DIR = BASE_DIR / "clips_editados"
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".ts", ".m4v", ".webm"}
 VIDIQ_MCP_URL = "https://mcp.vidiq.com/mcp"
-VANTS_INT_URL = "https://int.vants.cc"
+VANTS_INT_URL = "https://vants.cc/int"
 
 # Solo los 2 scopes mínimos de YouTube (evita el scope completo `youtube`).
 YOUTUBE_SCOPES = [
@@ -253,9 +253,10 @@ def detectar_carpetas_cortex(cfg: dict[str, Any]) -> list[Path]:
         if raiz.is_dir() and not candidatos:
             _agregar(raiz)
 
-    # Autodetección de carpeta local de Medal.tv (settings.json + rutas predeterminadas)
-    for carpeta_medal in medal_client.detectar_carpetas_medal(cfg):
-        _agregar(carpeta_medal)
+    # Medal.tv es 100% opcional: VANTS Clipper funciona de forma nativa sin Medal.
+    if (cfg.get("medal") or {}).get("detectar_carpeta_local", False):
+        for carpeta_medal in medal_client.detectar_carpetas_medal(cfg):
+            _agregar(carpeta_medal)
 
     # Carpeta propia de Instant Replay (F8) si ya existe o está activada
     if REPLAY_DIR.is_dir():
@@ -702,6 +703,67 @@ def subir_youtube_short(video_path: Path, seo: dict[str, Any], cfg: dict[str, An
     return url
 
 
+def subir_tiktok(video_path: Path, titulo: str, cfg: dict[str, Any]) -> str | None:
+    """Publica un clip vertical 9:16 en TikTok vía Content Posting API v2 (cuando la app esté aprobada y con token)."""
+    tk_cfg = (cfg.get("plataformas") or {}).get("tiktok") or {}
+    if not tk_cfg.get("activo", False) or not requests:
+        return None
+    token_file = BASE_DIR / str(tk_cfg.get("token") or "tiktok_token.json")
+    if not token_file.exists():
+        print("[TikTok] Pendiente de autorización/aprobación de TikTok Developers (falta tiktok_token.json).")
+        return None
+    try:
+        tk_data = json.loads(token_file.read_text(encoding="utf-8"))
+        access_token = str(tk_data.get("access_token") or "").strip()
+        if not access_token:
+            print("[TikTok] Token sin access_token válido.")
+            return None
+        file_size = video_path.stat().st_size
+        init_res = requests.post(
+            "https://open.tiktokapis.com/v2/post/publish/video/init/",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json; charset=UTF-8",
+            },
+            json={
+                "post_info": {
+                    "title": titulo[:150],
+                    "privacy_level": str(tk_cfg.get("privacidad") or "SELF_ONLY"),
+                },
+                "source_info": {
+                    "source": "FILE_UPLOAD",
+                    "video_size": file_size,
+                    "chunk_size": file_size,
+                    "total_chunk_count": 1,
+                },
+            },
+            timeout=20,
+        )
+        j = init_res.json() if init_res.ok else {}
+        upload_url = ((j.get("data") or {}).get("upload_url")) or ""
+        publish_id = ((j.get("data") or {}).get("publish_id")) or ""
+        if not upload_url:
+            print(f"[TikTok] No se pudo iniciar subida ({init_res.status_code}).")
+            return None
+        with video_path.open("rb") as fh:
+            put_res = requests.put(
+                upload_url,
+                headers={
+                    "Content-Type": "video/mp4",
+                    "Content-Range": f"bytes 0-{file_size - 1}/{file_size}",
+                    "Content-Length": str(file_size),
+                },
+                data=fh,
+                timeout=120,
+            )
+        if put_res.ok:
+            print(f"[TikTok] Clip enviado a TikTok (publish_id={publish_id}).")
+            return publish_id or "tiktok_ok"
+    except Exception as e:
+        print(f"[TikTok] Subida omitida ({e})")
+    return None
+
+
 def publicar_en_vants(url_youtube: str, titulo: str, juego: str, cfg: dict[str, Any] | None = None) -> bool:
     """Opcional: registra el enlace del Short en https://vants.cc/clips si VANTS_API_TOKEN está definido."""
     token = (os.environ.get("VANTS_API_TOKEN") or "").strip()
@@ -874,8 +936,10 @@ def procesar_clip(origen: Path, cfg: dict[str, Any], estado: dict[str, Any]) -> 
         )
 
     yt_url = None
+    tk_id = None
     if permitido:
         yt_url = subir_youtube_short(salida, seo, cfg)
+        tk_id = subir_tiktok(salida, seo["title"], cfg)
         if yt_url:
             publicar_en_vants(yt_url, seo["title"], juego, cfg)
             if not cuota_info or cuota_info.get("autoDiscord", True):
@@ -891,6 +955,7 @@ def procesar_clip(origen: Path, cfg: dict[str, Any], estado: dict[str, Any]) -> 
         "titulo": seo["title"],
         "seo_source": seo["source"],
         "youtube_url": yt_url,
+        "tiktok_publish_id": tk_id,
         "cuota_estado": motivo_cuota,
         "musica": str(pista.path) if pista.path else None,
         "soundcloud_credito": pista.credit_text or None,
@@ -992,7 +1057,7 @@ def vigilar_cortex(
             puente.replay_iniciado(recorder.hotkey, recorder.duracion_seg)
 
             def _guardar_desde_pc() -> None:
-                clip = recorder.guardar_clip()
+                clip = recorder.guardar_clip(forzar=True)
                 if not clip:
                     raise RuntimeError("enfriamiento_o_buffer_vacio")
                 print(f"[Instant Replay] Clip guardado desde VANTS PC -> {clip.name}")

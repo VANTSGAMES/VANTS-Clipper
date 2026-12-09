@@ -25,6 +25,110 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+# Mapa de procesos de juegos competitivos reconocidos (100 % Anti-Cheat Safe: solo lee nombre de proceso)
+JUEGOS_PROCESOS: dict[str, str] = {
+    "valorant-win64-shipping.exe": "VALORANT",
+    "valorant.exe": "VALORANT",
+    "cs2.exe": "CS2",
+    "csgo.exe": "CS2",
+    "fortniteclient-win64-shipping.exe": "Fortnite",
+    "league of legends.exe": "League of Legends",
+    "cod.exe": "Warzone",
+    "modernwarfare.exe": "Warzone",
+    "rocketleague.exe": "Rocket League",
+    "r5apex.exe": "Apex Legends",
+    "r5apex_dx12.exe": "Apex Legends",
+    "fc25.exe": "FC",
+    "fc26.exe": "FC",
+    "fc27.exe": "FC",
+    "overwatch.exe": "Overwatch",
+    "rainbowsix.exe": "Rainbow Six",
+    "tslgame.exe": "PUBG",
+    "gta5.exe": "GTA V",
+    "fivem.exe": "GTA V",
+    "dota2.exe": "Dota 2",
+    "marvel-win64-shipping.exe": "Marvel Rivals",
+}
+
+
+def detectar_proceso_primer_plano() -> str | None:
+    """Devuelve el nombre del ejecutable en primer plano en Windows (solo QueryLimitedInfo, anti-cheat safe)."""
+    if os.name != "nt":
+        return None
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return None
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+        if not handle:
+            return None
+        try:
+            buf_len = wintypes.DWORD(512)
+            buf = ctypes.create_unicode_buffer(512)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len)):
+                return Path(buf.value).name.lower()
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return None
+    return None
+
+
+def detectar_juego_en_primer_plano(procesos_extra: dict[str, str] | None = None) -> str | None:
+    """Devuelve el nombre del juego si la ventana activa pertenece a un videojuego real, o None."""
+    exe = detectar_proceso_primer_plano()
+    if not exe:
+        return None
+    mapa = dict(JUEGOS_PROCESOS)
+    if procesos_extra:
+        for k, v in procesos_extra.items():
+            mapa[str(k).strip().lower()] = str(v).strip()
+    return mapa.get(exe)
+
+
+def analizar_energia_segmento(segmento: Path, ffmpeg_bin: str) -> tuple[float, float] | None:
+    """Mide (mean_volume_db, max_volume_db) de un segmento .ts con FFmpeg volumedetect."""
+    if not ffmpeg_bin or not segmento.is_file():
+        return None
+    try:
+        proc = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-i", str(segmento), "-af", "volumedetect", "-vn", "-sn", "-dn", "-f", "null", "-"],
+            capture_output=True,
+            text=True,
+            timeout=6,
+        )
+        out = (proc.stderr or "") + "\n" + (proc.stdout or "")
+        m_mean = re.search(r"mean_volume:\s*(-?[0-9]+(?:\.[0-9]+)?)\s*dB", out)
+        m_max = re.search(r"max_volume:\s*(-?[0-9]+(?:\.[0-9]+)?)\s*dB", out)
+        if not m_mean or not m_max:
+            return None
+        return float(m_mean.group(1)), float(m_max.group(1))
+    except Exception:
+        return None
+
+
+def es_momento_destacado(
+    mean_db: float,
+    max_db: float,
+    baseline_db: float,
+    salto_db: float = 6.0,
+    pico_min_db: float = -3.5,
+) -> bool:
+    """True solo cuando hay un pico real de acción/reacción muy por encima del ruido base (nunca silencio/escritorio)."""
+    if mean_db <= -42.0:
+        return False
+    return max_db >= pico_min_db and (mean_db - baseline_db) >= salto_db
+
+
 # Prioridad de encoders hardware H.264
 HW_ENCODER_PRIORITY = ("h264_nvenc", "h264_amf", "h264_qsv", "libx264")
 
@@ -564,7 +668,10 @@ class InstantReplayRecorder:
         self.ffmpeg_bin = ffmpeg_bin or shutil.which("ffmpeg") or ""
         self.duracion_seg = max(10, min(120, int(self.cfg_replay.get("duracion_seg") or 30)))
         self.segmento_seg = max(2, min(10, int(self.cfg_replay.get("segmento_seg") or 5)))
-        self.cooldown_seg = max(1.0, float(self.cfg_replay.get("cooldown_seg") or 3.0))
+        self.cooldown_seg = max(1.0, float(self.cfg_replay.get("cooldown_seg") or 10.0))
+        self.solo_en_juego = bool(self.cfg_replay.get("solo_en_juego", True))
+        self.auto_destacados = bool(self.cfg_replay.get("auto_destacados", False))
+        self.cooldown_destacado_seg = max(30.0, float(self.cfg_replay.get("cooldown_destacado_seg") or 45.0))
         self.hotkey = str(self.cfg_replay.get("hotkey") or "F8").strip() or "F8"
         self.juego = str(cfg.get("juego_default") or "VALORANT")
 
@@ -579,6 +686,9 @@ class InstantReplayRecorder:
         self.tiene_audio = False
         self._proc: subprocess.Popen[bytes] | None = None
         self._hotkey_listener: WindowsHotkeyListener | None = None
+        self._destacados_stop = threading.Event()
+        self._destacados_thread: threading.Thread | None = None
+        self._ultimo_destacado = 0.0
         self._lock = threading.Lock()
         self._ultimo_volcado = 0.0
 
@@ -634,15 +744,79 @@ class InstantReplayRecorder:
             if self._hotkey_listener.iniciar():
                 print(
                     f"[Instant Replay] Hotkey global activa: pulsa [{self._hotkey_listener.etiqueta}] "
-                    f"para guardar los últimos {self.duracion_seg}s."
+                    f"para guardar los últimos {self.duracion_seg}s (solo_en_juego={self.solo_en_juego})."
                 )
             else:
                 print(f"[Instant Replay] Aviso: {self._hotkey_listener.error}")
+
+        if self.auto_destacados and self.tiene_audio:
+            self._iniciar_detector_destacados()
         return True
+
+    def _iniciar_detector_destacados(self) -> None:
+        self._destacados_stop.clear()
+
+        def _loop() -> None:
+            vistos: set[tuple[str, int]] = set()
+            baseline_db: float | None = None
+            while not self._destacados_stop.is_set():
+                self._destacados_stop.wait(max(3.0, float(self.segmento_seg)))
+                if self._destacados_stop.is_set():
+                    break
+                juego_activo = detectar_juego_en_primer_plano()
+                if not juego_activo:
+                    # Fuera del juego jamás dispara clips automáticos
+                    continue
+                segs = seleccionar_segmentos_recientes(
+                    self.buffer_dir,
+                    duracion_seg=self.segmento_seg * 2,
+                    segmento_seg=self.segmento_seg,
+                    excluir_en_escritura=True,
+                )
+                if not segs:
+                    continue
+                ultimo = segs[-1]
+                try:
+                    clave = (ultimo.name, int(ultimo.stat().st_mtime))
+                except OSError:
+                    continue
+                if clave in vistos:
+                    continue
+                vistos.add(clave)
+                if len(vistos) > 40:
+                    vistos.clear()
+                energia = analizar_energia_segmento(ultimo, self.ffmpeg_bin)
+                if not energia:
+                    continue
+                mean_db, max_db = energia
+                if baseline_db is None:
+                    baseline_db = mean_db
+                    continue
+                ahora = time.time()
+                if (
+                    (ahora - self._ultimo_destacado) >= self.cooldown_destacado_seg
+                    and es_momento_destacado(mean_db, max_db, baseline_db)
+                ):
+                    self._ultimo_destacado = ahora
+                    try:
+                        clip = self.guardar_clip(forzar=False)
+                        if clip:
+                            print(f"[Destacado {juego_activo}] Momento épico detectado -> {clip.name}")
+                            if self.cfg_replay.get("sonido_confirmacion", True):
+                                _sonido_clip_guardado()
+                            if self.on_clip_saved:
+                                self.on_clip_saved(clip)
+                    except Exception as e:
+                        print(f"[Destacado] Omitido: {e}")
+                # Actualiza línea base suavizada (EMA)
+                baseline_db = baseline_db * 0.85 + mean_db * 0.15
+
+        self._destacados_thread = threading.Thread(target=_loop, name="vants-destacados", daemon=True)
+        self._destacados_thread.start()
 
     def _al_pulsar_hotkey(self) -> None:
         try:
-            clip = self.guardar_clip()
+            clip = self.guardar_clip(forzar=False)
             if clip:
                 print(f"[Instant Replay] Clip guardado al instante -> {clip.name}")
                 if self.cfg_replay.get("sonido_confirmacion", True):
@@ -652,8 +826,12 @@ class InstantReplayRecorder:
         except Exception as e:
             print(f"[Instant Replay] No se pudo guardar el clip: {e}")
 
-    def guardar_clip(self, excluir_en_escritura: bool = True) -> Path | None:
+    def guardar_clip(self, excluir_en_escritura: bool = True, forzar: bool = True) -> Path | None:
         with self._lock:
+            juego_detectado = detectar_juego_en_primer_plano()
+            if self.solo_en_juego and not forzar and os.name == "nt" and not juego_detectado:
+                print("[Instant Replay] Ignorado: no hay ningún juego activo en primer plano (solo_en_juego=true).")
+                return None
             ahora = time.time()
             if (ahora - self._ultimo_volcado) < self.cooldown_seg:
                 return None
@@ -663,7 +841,7 @@ class InstantReplayRecorder:
                 self.destino_dir,
                 duracion_seg=self.duracion_seg,
                 segmento_seg=self.segmento_seg,
-                juego=self.juego,
+                juego=juego_detectado or self.juego,
                 ffmpeg_bin=self.ffmpeg_bin,
                 tiene_audio=self.tiene_audio,
                 excluir_en_escritura=excluir_en_escritura,
@@ -673,6 +851,10 @@ class InstantReplayRecorder:
         return self._proc is not None and self._proc.poll() is None
 
     def detener(self) -> None:
+        self._destacados_stop.set()
+        if self._destacados_thread and self._destacados_thread.is_alive():
+            self._destacados_thread.join(timeout=1.5)
+        self._destacados_thread = None
         if self._hotkey_listener:
             self._hotkey_listener.detener()
             self._hotkey_listener = None

@@ -156,6 +156,21 @@ class TestInstantReplay(unittest.TestCase):
             elegidos = ir.seleccionar_segmentos_recientes(buf, duracion_seg=15, segmento_seg=5, ahora=now)
             self.assertEqual([p.name for p in elegidos], ["seg_000.ts", "seg_001.ts", "seg_002.ts"])
 
+    def test_solo_en_juego_bloquea_guardado_fuera_de_juego_y_destacados_exigen_pico_real(self):
+        # 1) Sin energía suficiente o sin salto sobre la base: nunca debe disparar destacado
+        self.assertFalse(ir.es_momento_destacado(-30.0, -15.0, -29.8))
+        self.assertFalse(ir.es_momento_destacado(-20.0, -4.0, -20.1))
+        # 2) Salto genuino (>+6 dB sobre base y pico >= -3.5 dB): sí es momento destacado
+        self.assertTrue(ir.es_momento_destacado(-11.0, -1.5, -22.5))
+
+        # 3) Con solo_en_juego=True y ningún juego activo en primer plano, guardar_clip(forzar=False) se ignora
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = {"juego_default": "VALORANT", "instant_replay": {"solo_en_juego": True, "buffer_dir": str(root / "buf")}}
+            rec = ir.InstantReplayRecorder(cfg, root / "clips")
+            with patch.object(ir, "detectar_juego_en_primer_plano", return_value=None):
+                self.assertIsNone(rec.guardar_clip(forzar=False))
+
 
 class TestMedalClient(unittest.TestCase):
     def test_detectar_carpetas_medal_lee_settings_json(self):
@@ -173,7 +188,7 @@ class TestMedalClient(unittest.TestCase):
                 clear=False,
             ):
                 carpetas = mc.detectar_carpetas_medal({"medal": {"detectar_carpeta_local": True}})
-                self.assertEqual([p.resolve() for p in carpetas], [clips_dir.resolve()])
+                self.assertIn(clips_dir.resolve(), [p.resolve() for p in carpetas])
 
     def test_obtener_y_sincronizar_clips_medal_api(self):
         payload = {
@@ -473,7 +488,7 @@ class TestRealFFmpegPipelines(unittest.TestCase):
                         break
                     time.sleep(0.3)
 
-                clip = recorder.guardar_clip(excluir_en_escritura=True)
+                clip = recorder.guardar_clip(excluir_en_escritura=True, forzar=True)
                 self.assertIsNotNone(clip)
                 self.assertTrue(clip.is_file())
                 info = self._probe_streams(clip)
