@@ -190,7 +190,7 @@ python3 -m unittest test_vants_clipper.py -v
 
 ---
 
-## Ecosistema VANTS (`vants.cc`)
+## Enlaces oficiales (`vants.cc`)
 
 - **Web oficial:** https://vants.cc
 - **Integraciones API:** https://int.vants.cc
